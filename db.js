@@ -220,7 +220,7 @@ function seed() {
   if (!roundCount && fs.existsSync(seedFile)) {
     const products = JSON.parse(fs.readFileSync(seedFile, 'utf8'));
     const r = db.prepare("INSERT INTO rounds (name, status, notes) VALUES (?, 'draft', ?)")
-      .run('Next pre-order (from master template)', 'Products loaded from the Wholesale Pre-Order Form Master Template. Set the due date and expected arrival, then open the round.');
+      .run('January 2027 Pre-Order (arrival March 2027)', 'Products loaded from the Afri Imports pre-order form. Set the due date and expected arrival, then open the round.');
     insertRoundItems(r.lastInsertRowid, products);
   }
 }
