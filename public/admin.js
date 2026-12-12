@@ -394,18 +394,23 @@ async function showWholesalers() {
   const list = await api('/api/admin/wholesalers');
   view.innerHTML = `
     <div class="row" style="margin-bottom:1rem"><h1 style="margin:0">Wholesaler logins</h1><span class="spacer"></span><button class="primary" id="add">Add wholesaler</button></div>
-    <p class="muted" style="margin-top:0">Each wholesaler gets their own username and password, and only ever sees their own orders.</p>
-    <div class="table-wrap"><table><thead><tr><th>Business</th><th>Username</th><th>Contact</th><th>Email / phone</th><th>Account code</th><th>Status</th><th></th></tr></thead><tbody>
-    ${list.map((w) => `<tr data-id="${w.id}"><td><b>${esc(w.business_name)}</b></td><td><code>${esc(w.username)}</code></td><td>${esc(w.contact_name || '')}</td>
-      <td class="small">${esc(w.email || '')}<br>${esc(w.phone || '')}</td><td>${esc(w.account_code || '')}</td>
+    <p class="muted" style="margin-top:0">Each wholesaler gets their own username and password, and only ever sees their own orders. When they first sign in they upload their business license and resale certificate, and they can't order until you approve them.</p>
+    ${pendingCount(list) ? `<div class="notice" style="margin-bottom:1rem"><b>${pendingCount(list)} wholesaler${pendingCount(list) > 1 ? 's are' : ' is'} waiting for approval.</b> Click <b>Review</b> to check their documents.</div>` : ''}
+    <div class="table-wrap"><table><thead><tr><th>Business</th><th>Username</th><th>Contact</th><th>Verification</th><th class="num">Past orders</th><th>Login</th><th></th></tr></thead><tbody>
+    ${list.map((w) => `<tr data-id="${w.id}"><td><b>${esc(w.business_name)}</b>${w.website ? `<div class="small"><a href="${esc(w.website)}" target="_blank" rel="noopener">${esc(w.website.replace(/^https?:\/\//, ''))}</a></div>` : ''}</td>
+      <td><code>${esc(w.username)}</code></td><td class="small">${esc(w.contact_name || '')}<br>${esc(w.email || '')}<br>${esc(w.phone || '')}</td>
+      <td>${VERIFY_BADGE(w)}${certWarn(w)}</td>
+      <td class="num">${int(w.history_orders)}</td>
       <td>${w.active ? '<span class="badge good">Active</span>' : '<span class="badge bad">Disabled</span>'}</td>
-      <td style="white-space:nowrap"><button class="small" data-a="edit">Edit</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted" style="padding:1.5rem">No wholesalers yet. Add your first one.</td></tr>'}
+      <td style="white-space:nowrap"><button class="small ${w.verification_status === 'pending' ? 'primary' : ''}" data-a="review">Review</button> <button class="small" data-a="history">Order history</button> <button class="small" data-a="edit">Edit</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted" style="padding:1.5rem">No wholesalers yet. Add your first one.</td></tr>'}
     </tbody></table></div>`;
   $('#add').onclick = () => wholesalerDialog();
   view.querySelector('tbody').addEventListener('click', async (e) => {
     const b = e.target.closest('button[data-a]'); if (!b) return;
     const w = list.find((x) => x.id === Number(b.closest('tr').dataset.id));
     if (b.dataset.a === 'edit') wholesalerDialog(w);
+    if (b.dataset.a === 'review') reviewDialog(w);
+    if (b.dataset.a === 'history') historyDialog(w);
     if (b.dataset.a === 'pw') {
       const custom = prompt(`New password for ${w.business_name}.\nLeave blank to generate one (8+ characters if you type your own).`, '');
       if (custom === null) return;
@@ -413,6 +418,81 @@ async function showWholesalers() {
     }
   });
 }
+const VERIFY_TEXT = { not_submitted: 'Not submitted', pending: 'Waiting for review', approved: 'Approved', rejected: 'Needs changes' };
+const VERIFY_BADGE = (w) => badge(w.verification_status || 'not_submitted', VERIFY_TEXT[w.verification_status] || w.verification_status);
+const pendingCount = (list) => list.filter((w) => w.verification_status === 'pending').length;
+const certWarn = (w) => {
+  if (!w.resale_cert_expiry) return '';
+  const days = Math.round((new Date(w.resale_cert_expiry + 'T00:00:00') - new Date()) / 864e5);
+  if (days < 0) return `<div class="small" style="color:var(--bad)">Certificate expired ${fmtDate(w.resale_cert_expiry)}</div>`;
+  if (days < 60) return `<div class="small" style="color:var(--warn)">Certificate expires ${fmtDate(w.resale_cert_expiry)}</div>`;
+  return '';
+};
+
+async function reviewDialog(w) {
+  let p; try { p = await api(`/api/admin/wholesalers/${w.id}/profile`); } catch (e) { return fail(e); }
+  const row = (k, v) => `<div><div class="small muted">${k}</div><div>${v || '<span class="muted">—</span>'}</div></div>`;
+  const doc = (k, label) => { const d = p.documents[k]; return row(label, d ? `<a href="/api/admin/documents/${d.id}" target="_blank" rel="noopener">${esc(d.filename)}</a> <span class="small muted">· ${Math.round(d.size / 1024)} KB · ${fmtDateTime(d.uploaded_at)}</span>` : '<span style="color:var(--bad)">Not uploaded</span>'); };
+  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(p.business_name)}</h2><div class="small">${VERIFY_BADGE(p)} ${p.submitted_at ? `<span class="muted">submitted ${fmtDateTime(p.submitted_at)}</span>` : ''}</div></div></div>
+    <div class="dlg-body stack">
+      <div class="form-grid">
+        ${row('Website', p.website ? `<a href="${esc(p.website)}" target="_blank" rel="noopener">${esc(p.website)}</a>` : '')}
+        ${row('Contact', [esc(p.contact_name || ''), esc(p.email || ''), esc(p.phone || '')].filter(Boolean).join('<br>'))}
+        <div class="full">${row('About the business', p.business_description ? `<span style="white-space:pre-wrap">${esc(p.business_description)}</span>` : '')}</div>
+        <div class="full">${row('Address', p.address ? `<span style="white-space:pre-wrap">${esc(p.address)}</span>` : '')}</div>
+        ${doc('business_license', 'Business license')}${row('License number', esc(p.license_number || ''))}
+        ${doc('resale_certificate', 'Resale certificate')}${row('Certificate number / state / expiry', [esc(p.resale_cert_number || ''), esc(p.resale_cert_state || ''), p.resale_cert_expiry ? fmtDate(p.resale_cert_expiry) : ''].filter(Boolean).join(' · '))}
+      </div>
+      <div class="notice small"><b>Before approving, check:</b> the business name and address match on both documents and the website; the certificate hasn't expired; and the resale certificate or seller's permit number is valid on the issuing state's online lookup (most state tax departments have one).</div>
+      ${p.verification_note ? `<div class="small"><b>Last note:</b> ${esc(p.verification_note)}</div>` : ''}
+      <label class="field">Note to the wholesaler (required if you ask for changes)<textarea id="vnote" rows="2" placeholder="e.g. The resale certificate has expired. Please upload the current one."></textarea></label>
+    </div>
+    <div class="dlg-foot"><button data-close>Close</button>
+      ${p.verification_status === 'approved' ? '<button class="danger" data-v="reopen" title="They will have to submit documents again before ordering">Ask for new documents</button>' : '<button class="danger" data-v="reject">Ask for changes</button>'}
+      ${p.verification_status !== 'approved' ? '<button class="primary" data-v="approve">Approve</button>' : ''}</div>`, { wide: true });
+  d.addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-v]'); if (!b) return;
+    const decision = b.dataset.v;
+    if (decision === 'approve' && (!p.documents.business_license || !p.documents.resale_certificate) && !confirm('Some documents are missing. Approve anyway?')) return;
+    try { await api(`/api/admin/wholesalers/${w.id}/verify`, { method: 'POST', body: { decision, note: $('#vnote', d).value } }); d.close(); toast(decision === 'approve' ? 'Approved — they can order now' : 'Sent back to the wholesaler'); showWholesalers(); }
+    catch (err) { fail(err); }
+  });
+}
+
+async function historyDialog(w) {
+  let h; try { h = await api(`/api/admin/wholesalers/${w.id}/history`); } catch (e) { return fail(e); }
+  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(w.business_name)} — order history</h2><div class="small muted">Used for the "Last order" and "Suggested" columns on their order form. The 4 most recent orders drive the suggestion.</div></div></div>
+    <div class="dlg-body stack">
+      <div class="table-wrap"><table><thead><tr><th>Date</th><th>Order</th><th>From</th><th class="num">Lines</th><th class="num">Cases</th><th></th></tr></thead><tbody>
+      ${h.map((o, i) => `<tr><td>${fmtDate(o.date)}</td><td>${esc(o.label)}${i < 4 ? ' <span class="badge open">used</span>' : ''}</td><td class="small">${o.source === 'portal' ? 'Ordered here' : 'Uploaded'}</td><td class="num">${int(o.lines)}</td><td class="num">${int(o.cases)}</td>
+        <td>${o.source === 'upload' ? `<button class="small danger" data-del="${o.id}">Remove</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="muted" style="padding:1rem">No past orders yet.</td></tr>'}
+      </tbody></table></div>
+      <div class="card stack" style="background:var(--paper)">
+        <h3 style="margin:0">Upload a previous order</h3>
+        <p class="small muted" style="margin:0">An Excel file with an <b>Item Number</b> column and a quantity column (<b>Order</b>, <b>Qty</b> or <b>Cases</b>), such as a filled-in pre-order form. If the file has a <b>Date</b> column (e.g. a sales history export), it's split into one order per date and the date below is ignored.</p>
+        <div class="form-grid">
+          <label class="field">Order date<input type="date" id="hdate"></label>
+          <label class="field">Name (optional)<input id="hlabel" placeholder="e.g. October 2026 pre-order"></label>
+        </div>
+        <div class="row"><button class="primary" id="hup">Choose Excel file…</button></div>
+      </div>
+    </div>
+    <div class="dlg-foot"><button class="primary" data-close>Done</button></div>`, { wide: true });
+  $('#hup', d).onclick = async () => {
+    const f = await pickFile('.xlsx'); if (!f) return;
+    try {
+      const r = await api(`/api/admin/wholesalers/${w.id}/history?date=${encodeURIComponent($('#hdate', d).value)}&label=${encodeURIComponent($('#hlabel', d).value)}`, { method: 'POST', body: f });
+      d.close(); toast(`Added ${r.orders} order${r.orders > 1 ? 's' : ''} (${r.lines} lines)${r.skipped_undated ? ` — ${r.skipped_undated} rows had no date and were skipped` : ''}`);
+      historyDialog(w); showWholesalers();
+    } catch (e) { fail(e); }
+  };
+  d.addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-del]'); if (!b) return;
+    if (!confirm('Remove this uploaded order from their history?')) return;
+    try { await api('/api/admin/history/' + b.dataset.del, { method: 'DELETE' }); d.close(); historyDialog(w); showWholesalers(); } catch (err) { fail(err); }
+  });
+}
+
 function wholesalerDialog(w) {
   const isNew = !w; w = w || { active: 1 };
   const f = (n, label, extra = '') => `<label class="field ${extra}">${label}<input name="${n}" value="${esc(w[n] || '')}"></label>`;
@@ -436,7 +516,7 @@ function wholesalerDialog(w) {
   };
 }
 function credentialsDialog(w, username, password) {
-  const msg = `Hi ${w.contact_name || w.business_name},\n\nYour pre-order portal login for ${COMPANY.name}:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nYou can fill in your order online, sign your purchase order, and see your final order, best-before dates and invoice there. Please change your password after you first sign in.`;
+  const msg = `Hi ${w.contact_name || w.business_name},\n\nYour pre-order portal login for ${COMPANY.name}:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nWhen you first sign in, please add your website and a short description of your business, and upload your business license and resale certificate. Once we've approved them you can fill in your order online, sign your purchase order, and see your final order, best-before dates and invoice there. Please change your password after you first sign in.`;
   const d = dialog(`<div class="dlg-head"><h2>Login details for ${esc(w.business_name)}</h2></div>
     <div class="dlg-body stack"><div class="notice">This password is shown only once. Copy it now — you can always reset it later.</div>
     <div class="copybox" id="cb">${esc(msg)}</div></div>

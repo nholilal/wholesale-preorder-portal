@@ -157,3 +157,17 @@ dialog .dlg-foot { padding: .9rem 1.2rem; border-top: 1px solid var(--line); dis
 
 td select.cell { min-width: 9.5rem; }
 #ct td:nth-child(2) { min-width: 220px; }
+
+/* suggestions & verification */
+.insight { border-left: 4px solid var(--accent); }
+.trend { font-size: .72rem; font-weight: 700; margin-left: .15rem; }
+.trend.up { color: var(--good); } .trend.down { color: var(--bad); }
+.trend.new { background: var(--info-bg); color: #1f4a8a; border-radius: 999px; padding: 0 .35rem; font-weight: 600; }
+.link-btn { background: none; border: 0; padding: .2rem .1rem; font: inherit; color: var(--ink); cursor: pointer; font-variant-numeric: tabular-nums; white-space: nowrap; }
+.link-btn:hover { text-decoration: underline dotted; }
+td.sug { background: #fbf6ec; }
+.doc-row { padding: .6rem 0; border-top: 1px solid var(--line); }
+.badge.pending { background: var(--warn-bg); color: var(--warn); }
+.badge.approved { background: var(--good-bg); color: var(--good); }
+.badge.rejected { background: var(--bad-bg); color: var(--bad); }
+.badge.not_submitted { background: #eee; color: #555; }

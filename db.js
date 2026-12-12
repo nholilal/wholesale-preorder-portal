@@ -108,6 +108,53 @@ CREATE TABLE IF NOT EXISTS activity (
 );
 `);
 
+// ---------- later additions (safe to run on an existing database) ----------
+function addColumn(table, col, def) {
+  if (!db.prepare(`PRAGMA table_info(${table})`).all().some((c) => c.name === col)) db.exec(`ALTER TABLE ${table} ADD COLUMN ${col} ${def}`);
+}
+// business verification before a wholesaler can order
+addColumn('users', 'website', 'TEXT');
+addColumn('users', 'business_description', 'TEXT');
+addColumn('users', 'license_number', 'TEXT');
+addColumn('users', 'resale_cert_number', 'TEXT');
+addColumn('users', 'resale_cert_state', 'TEXT');
+addColumn('users', 'resale_cert_expiry', 'TEXT');
+addColumn('users', 'verification_status', "TEXT NOT NULL DEFAULT 'not_submitted'"); // not_submitted | pending | approved | rejected
+addColumn('users', 'verification_note', 'TEXT');
+addColumn('users', 'submitted_at', 'TEXT');
+addColumn('users', 'reviewed_at', 'TEXT');
+db.exec(`
+CREATE TABLE IF NOT EXISTS documents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL CHECK (kind IN ('business_license','resale_certificate')),
+  filename TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  data BLOB NOT NULL,
+  uploaded_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE INDEX IF NOT EXISTS documents_user ON documents(user_id, kind);
+
+-- past orders uploaded by the admin (orders placed in the portal are read from orders/order_lines)
+CREATE TABLE IF NOT EXISTS history_orders (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  order_date TEXT NOT NULL,
+  label TEXT,
+  created_at TEXT NOT NULL DEFAULT (datetime('now'))
+);
+CREATE TABLE IF NOT EXISTS history_lines (
+  history_id INTEGER NOT NULL REFERENCES history_orders(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL,
+  name TEXT,
+  qty INTEGER NOT NULL,
+  PRIMARY KEY (history_id, sku)
+);
+`);
+// admins never need verifying
+db.prepare("UPDATE users SET verification_status = 'approved' WHERE role = 'admin' AND verification_status != 'approved'").run();
+
 // ---------- passwords ----------
 function hashPassword(pw) {
   const salt = crypto.randomBytes(16);
@@ -215,11 +262,9 @@ function seed() {
     console.log(' Change it after first login (Settings > My password).');
     console.log('==============================================\n');
   }
-  // optional test wholesaler, so the order form can be tried straight away
-  if (process.env.DEMO_PASSWORD && !db.prepare("SELECT 1 FROM users WHERE username = 'demo'").get()) {
-    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name) VALUES ('wholesaler', 'demo', ?, 'Demo Wholesaler', 'Demo')")
-      .run(hashPassword(process.env.DEMO_PASSWORD));
-  }
+  // optional test logins (DEMO_PASSWORD): 'demo' is verified and has made-up order history,
+  // 'newcustomer' has to go through business verification first
+  if (process.env.DEMO_PASSWORD) seedDemo(process.env.DEMO_PASSWORD);
   const roundCount = db.prepare('SELECT COUNT(*) c FROM rounds').get().c;
   const seedFile = path.join(__dirname, 'seed', 'products.json');
   if (!roundCount && fs.existsSync(seedFile)) {
@@ -228,6 +273,37 @@ function seed() {
       .run('January 2027 Pre-Order (arrival March 2027)', 'Order form for January 2027, for arrival March 2027. Prices are suggested and may change before invoicing.');
     insertRoundItems(r.lastInsertRowid, products);
   }
+}
+
+function seedDemo(password) {
+  if (!db.prepare("SELECT 1 FROM users WHERE username = 'newcustomer'").get()) {
+    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name) VALUES ('wholesaler', 'newcustomer', ?, 'New Customer (test)', 'Test')")
+      .run(hashPassword(password));
+  }
+  if (db.prepare("SELECT 1 FROM users WHERE username = 'demo'").get()) return;
+  const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, website, business_description,
+      verification_status, verification_note, reviewed_at) VALUES ('wholesaler', 'demo', ?, 'Demo Wholesaler', 'Demo', 'https://example.com',
+      'Test account with made-up order history.', 'approved', 'Test account', datetime('now'))`).run(hashPassword(password)).lastInsertRowid;
+  const seedFile = path.join(__dirname, 'seed', 'products.json');
+  if (!fs.existsSync(seedFile)) return;
+  const products = JSON.parse(fs.readFileSync(seedFile, 'utf8'));
+  // three made-up past orders over the same 40 products, with some trending up, some down, some dropped
+  let x = 7; const rnd = () => (x = (x * 48271) % 2147483647) / 2147483647;
+  const picks = products.filter((_, i) => i % 18 === 0).slice(0, 40);
+  const dates = [['2026-01-15', 'January 2026 pre-order'], ['2026-05-14', 'May 2026 pre-order'], ['2026-09-17', 'September 2026 pre-order']];
+  const insH = db.prepare('INSERT INTO history_orders (user_id, order_date, label) VALUES (?, ?, ?)');
+  const insL = db.prepare('INSERT INTO history_lines (history_id, sku, name, qty) VALUES (?, ?, ?, ?)');
+  db.transaction(() => {
+    dates.forEach(([d, label], k) => {
+      const h = insH.run(id, d, label + ' (test data)').lastInsertRowid;
+      picks.forEach((p, i) => {
+        const base = 1 + Math.floor(rnd() * 6);
+        const pattern = i % 5; // 0 up, 1 down, 2 steady, 3 dropped lately, 4 new lately
+        let q = pattern === 0 ? base + k * 2 : pattern === 1 ? Math.max(0, base + 4 - k * 2) : pattern === 2 ? base : pattern === 3 ? (k < 2 ? base : 0) : (k === 2 ? base : 0);
+        if (q > 0) insL.run(h, p.sku, p.name, q);
+      });
+    });
+  })();
 }
 
 function insertRoundItems(roundId, products, { replace = false } = {}) {
@@ -246,4 +322,4 @@ function insertRoundItems(roundId, products, { replace = false } = {}) {
   })();
 }
 
-module.exports = { db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems, DEFAULT_TERMS };
+module.exports = { seedDemo, db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems, DEFAULT_TERMS };

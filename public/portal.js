@@ -15,9 +15,101 @@ const view = $('#view');
 function route() {
   const [name, id] = location.hash.slice(1).split('/');
   window.scrollTo(0, 0);
+  if (ME.role === 'wholesaler' && ME.verification_status !== 'approved') return showOnboarding(name === 'edit').catch(fail);
   if (name === 'order' && id) return showOrder(id).catch(fail);
   if (name === 'sign' && id) return showSign(id).catch(fail);
   return showHome().catch(fail);
+}
+
+// ---------------- business verification (before first order) ----------------
+const DOCS = { business_license: 'Business license', resale_certificate: 'Resale certificate' };
+async function showOnboarding(forceEdit = false) {
+  const p = await api('/api/my/profile');
+  ME.verification_status = p.verification_status;
+  if (p.verification_status === 'approved') { location.hash = ''; return route(); }
+  const st = p.verification_status;
+  if (st === 'pending' && !forceEdit) {
+    view.innerHTML = `
+      <h1>Thanks, we're checking your details</h1>
+      <div class="notice info">We're reviewing your business license and resale certificate. You'll be able to see the order form and place orders as soon as you're approved. This usually takes one business day.</div>
+      <div class="card stack" style="margin-top:1rem">${summaryHtml(p)}
+        <div class="row"><a class="btn" href="#edit">Change details or documents</a></div></div>`;
+    return;
+  }
+  view.innerHTML = `
+    <h1>Set up your wholesale account</h1>
+    <p class="muted">Before you can order, we need to confirm you're a registered business that buys for resale. Fill in the details below and upload both documents. We'll review them and let you know.</p>
+    ${st === 'rejected' ? `<div class="notice bad" style="margin-bottom:1rem"><b>We couldn't approve your account yet.</b>${p.verification_note ? `<div style="margin-top:.3rem;white-space:pre-wrap">${esc(p.verification_note)}</div>` : ''}<div class="small" style="margin-top:.3rem">Please fix this and submit again.</div></div>` : ''}
+    ${st === 'pending' ? `<div class="notice info" style="margin-bottom:1rem">Your details are with us for review. If you change anything, press <b>Submit for review</b> again.</div>` : ''}
+    <form id="ob" class="stack">
+      <div class="card stack">
+        <h2>About your business</h2>
+        <div class="form-grid">
+          <label class="field">Business name *<input name="business_name" value="${esc(p.business_name || '')}" required></label>
+          <label class="field">Website *<input name="website" inputmode="url" autocapitalize="none" placeholder="www.yourbusiness.com" value="${esc(p.website || '')}"></label>
+          <label class="field full">Short description of your business *
+            <textarea name="business_description" rows="4" maxlength="1000" placeholder="e.g. Two African grocery stores in Houston and an online shop. We sell South African pantry foods, snacks and drinks.">${esc(p.business_description || '')}</textarea>
+            <span class="small muted" id="desc-count"></span></label>
+          <label class="field">Contact name<input name="contact_name" value="${esc(p.contact_name || '')}"></label>
+          <label class="field">Email<input name="email" type="email" value="${esc(p.email || '')}"></label>
+          <label class="field">Phone<input name="phone" type="tel" value="${esc(p.phone || '')}"></label>
+          <label class="field full">Business address<textarea name="address" rows="2">${esc(p.address || '')}</textarea></label>
+        </div>
+      </div>
+      <div class="card stack">
+        <h2>Documents</h2>
+        <p class="small muted" style="margin:0">PDF, JPG or PNG, up to 10 MB each. A clear phone photo is fine.</p>
+        ${Object.entries(DOCS).map(([k, label]) => docRow(k, label, p.documents[k])).join('')}
+        <div class="form-grid">
+          <label class="field">Business license number<input name="license_number" value="${esc(p.license_number || '')}"></label>
+          <label class="field">Resale certificate / seller's permit number<input name="resale_cert_number" value="${esc(p.resale_cert_number || '')}"></label>
+          <label class="field">State that issued the certificate<input name="resale_cert_state" placeholder="e.g. TX" value="${esc(p.resale_cert_state || '')}"></label>
+          <label class="field">Certificate expiry date (if it has one)<input name="resale_cert_expiry" type="date" value="${esc(p.resale_cert_expiry || '')}"></label>
+        </div>
+      </div>
+      <div id="ob-err" class="notice bad hidden"></div>
+      <div class="row"><button class="primary" id="ob-submit">Submit for review</button><span class="small muted" id="ob-state"></span></div>
+    </form>`;
+  const form = $('#ob');
+  const count = () => { const n = form.business_description.value.trim().length; $('#desc-count').textContent = n < 20 ? `${20 - n} more characters needed` : `${n} / 1000`; };
+  form.business_description.addEventListener('input', count); count();
+  const body = () => Object.fromEntries(['business_name', 'website', 'business_description', 'contact_name', 'email', 'phone', 'address', 'license_number', 'resale_cert_number', 'resale_cert_state', 'resale_cert_expiry'].map((n) => [n, form[n].value]));
+  form.addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-upload]'); if (!b) return;
+    e.preventDefault();
+    const f = await pickFile('.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png'); if (!f) return;
+    if (f.size > 10 * 1024 * 1024) return toast('That file is over 10 MB', true);
+    b.disabled = true; b.textContent = 'Uploading…';
+    try {
+      await api('/api/my/profile', { method: 'PUT', body: body() }).catch(() => {});
+      const np = await api(`/api/my/documents?kind=${b.dataset.upload}&filename=${encodeURIComponent(f.name)}`, { method: 'POST', body: f });
+      $(`#doc-${b.dataset.upload}`).outerHTML = docRow(b.dataset.upload, DOCS[b.dataset.upload], np.documents[b.dataset.upload]);
+      toast('Uploaded');
+    } catch (err) { fail(err); b.disabled = false; b.textContent = 'Upload'; }
+  });
+  form.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    $('#ob-err').classList.add('hidden');
+    try {
+      await api('/api/my/profile', { method: 'PUT', body: body() });
+      await api('/api/my/verification/submit', { method: 'POST', body: {} });
+      ME.verification_status = 'pending'; location.hash = ''; showOnboarding();
+      toast('Submitted. We’ll review your details shortly.');
+    } catch (err) { $('#ob-err').textContent = err.message; $('#ob-err').classList.remove('hidden'); }
+  });
+}
+function docRow(kind, label, d) {
+  return `<div class="row doc-row" id="doc-${kind}">
+    <div style="flex:1;min-width:180px"><b>${esc(label)} *</b><div class="small ${d ? '' : 'muted'}">${d ? `✓ <a href="/api/my/documents/${d.id}" target="_blank" rel="noopener">${esc(d.filename)}</a> · uploaded ${fmtDateTime(d.uploaded_at)}` : 'Not uploaded yet'}</div></div>
+    <button class="${d ? 'small' : 'small primary'}" data-upload="${kind}" type="button">${d ? 'Replace' : 'Upload'}</button></div>`;
+}
+function summaryHtml(p) {
+  const row = (k, v) => (v ? `<div><span class="muted small">${k}</span><div>${v}</div></div>` : '');
+  return `<div class="form-grid">
+    ${row('Business', esc(p.business_name))}${row('Website', `<a href="${esc(p.website)}" target="_blank" rel="noopener">${esc(p.website)}</a>`)}
+    <div class="full">${row('About the business', `<span style="white-space:pre-wrap">${esc(p.business_description)}</span>`)}</div>
+    ${Object.entries(DOCS).map(([k, l]) => row(l, p.documents[k] ? `<a href="/api/my/documents/${p.documents[k].id}" target="_blank" rel="noopener">${esc(p.documents[k].filename)}</a>` : '—')).join('')}
+    ${row('Submitted', fmtDateTime(p.submitted_at))}</div>`;
 }
 
 // ---------------- home ----------------
@@ -58,6 +150,12 @@ async function showOrder(roundId) {
   const d = await api('/api/my/rounds/' + roundId);
   ORD = { ...d, pending: {}, roundId };
   const { round, items, previous, editable, order } = d;
+  const sug = d.suggestions || {};
+  const sugLines = Object.entries(sug).filter(([, v]) => v.qty > 0);
+  const sugCases = sugLines.reduce((a, [, v]) => a + v.qty, 0);
+  const priceOf = Object.fromEntries(items.map((i) => [i.sku, i.price]));
+  const sugValue = sugLines.reduce((a, [k, v]) => a + v.qty * (priceOf[k] || 0), 0);
+  const hasHist = (d.history || []).length > 0;
   const st = order?.status || 'draft';
   view.innerHTML = `
     <div class="row" style="margin-bottom:.5rem"><a href="#">← All orders</a></div>
@@ -83,21 +181,37 @@ async function showOrder(roundId) {
         </div>
       </div>
     </div>
+    ${hasHist ? `<div class="card insight" style="margin-bottom:1rem">
+      <div class="row" style="align-items:flex-start">
+        <div style="flex:1;min-width:240px">
+          <h3 style="margin:0 0 .25rem">Your suggested order</h3>
+          <div class="small muted">Based on your last ${d.history.length === 1 ? 'order' : d.history.length + ' orders'}: ${d.history.map((h) => `${esc(h.label)}${h.date ? ' (' + fmtDate(h.date) + ')' : ''}`).join(' · ')}.
+          Recent orders count most; items you've stopped ordering drop off.</div>
+          <div style="margin-top:.4rem"><b>${int(sugLines.length)}</b> lines · <b>${int(sugCases)}</b> cases · about <b>${money(sugValue)}</b></div>
+          ${d.not_on_form ? `<div class="small muted" style="margin-top:.25rem">${int(d.not_on_form)} item${d.not_on_form > 1 ? 's' : ''} you usually order ${d.not_on_form > 1 ? 'are' : 'is'} not on this order form.</div>` : ''}
+        </div>
+        ${editable && sugLines.length ? `<div class="stack"><button class="primary" id="fill-sug">Fill in suggested quantities</button>
+          ${previous.name ? `<button class="small" id="copy-prev">Copy last order instead</button>` : ''}</div>` : ''}
+      </div>
+      <div class="small muted" style="margin-top:.5rem"><span class="trend up">▲</span> ordering more lately · <span class="trend down">▼</span> ordering less · <span class="trend new">new</span> first ordered last time. Tap a suggestion to see the past quantities.</div>
+    </div>` : ''}
     <div class="row" style="margin-bottom:.75rem">
       <input id="q" type="search" placeholder="Search item name or number…" style="flex:1;min-width:220px">
       <label class="row small"><input type="checkbox" id="only-mine"> Only items on my order</label>
+      ${hasHist ? `<label class="row small"><input type="checkbox" id="only-usual"> Only items I usually order</label>` : ''}
       <label class="row small"><input type="checkbox" id="hide-flag"> Hide possibly discontinued</label>
       ${editable ? `<button class="small" id="import">Upload filled Excel form</button>` : ''}
-      ${previous.name && editable ? `<button class="small" id="copy-prev">Copy last order (${esc(previous.name)})</button>` : ''}
+      ${previous.name && editable && !hasHist ? `<button class="small" id="copy-prev">Copy last order (${esc(previous.name)})</button>` : ''}
     </div>
     <div class="table-wrap">
       <table id="tbl">
         <thead><tr>
           <th>Item #</th><th>Item</th><th class="hide-sm">Unit of measure</th><th class="num">Price / case</th>
-          ${previous.name ? `<th class="num hide-sm" title="${esc(previous.name)}">Last order</th>` : ''}
-          <th class="num">Cases</th><th class="num">Units</th><th class="num">Line total</th><th class="hide-sm">Expected arrival</th>
+          ${previous.name ? `<th class="num" title="${esc(previous.name)}${previous.date ? ' · ' + fmtDate(previous.date) : ''}">Last order<div class="small muted" style="font-weight:400">${previous.date ? fmtDate(previous.date) : ''}</div></th>` : ''}
+          ${hasHist ? '<th class="num">Suggested</th>' : ''}
+          <th class="num">Cases</th><th class="num hide-sm">Units</th><th class="num">Line total</th><th class="hide-sm">Expected arrival</th>
         </tr></thead>
-        <tbody>${items.map((it) => rowHtml(it, d.lines[it.sku] || 0, previous, editable)).join('')}</tbody>
+        <tbody>${items.map((it) => rowHtml(it, d.lines[it.sku] || 0, previous, editable, hasHist ? sug : null)).join('')}</tbody>
       </table>
     </div>
     <div class="card" style="margin-top:1rem">
@@ -109,20 +223,36 @@ async function showOrder(roundId) {
   const tbody = $('#tbl tbody');
   tbody.addEventListener('input', (e) => { if (e.target.matches('input.qty')) onQty(e.target); });
   tbody.addEventListener('click', (e) => {
+    const sb = e.target.closest('[data-why]');
+    if (sb) { toast(sb.dataset.why); return; }
     const b = e.target.closest('button[data-step]'); if (!b) return;
     const inp = b.parentElement.querySelector('input.qty');
     inp.value = Math.max(0, (parseInt(inp.value, 10) || 0) + Number(b.dataset.step)); onQty(inp);
   });
   const filter = () => {
-    const q = $('#q').value.trim().toLowerCase(), mine = $('#only-mine').checked, hide = $('#hide-flag').checked;
+    const q = $('#q').value.trim().toLowerCase(), mine = $('#only-mine').checked, hide = $('#hide-flag').checked, usual = $('#only-usual')?.checked;
     for (const tr of tbody.rows) {
       const qty = parseInt(tr.querySelector('input.qty')?.value || tr.dataset.qty, 10) || 0;
-      const show = (!q || tr.dataset.search.includes(q)) && (!mine || qty > 0) && (!hide || !tr.dataset.flag);
+      const show = (!q || tr.dataset.search.includes(q)) && (!mine || qty > 0) && (!hide || !tr.dataset.flag) && (!usual || tr.dataset.usual || qty > 0);
       tr.classList.toggle('hidden', !show);
     }
   };
   $('#q').addEventListener('input', debounce(filter, 150));
   $('#only-mine').onchange = filter; $('#hide-flag').onchange = filter;
+  if ($('#only-usual')) $('#only-usual').onchange = filter;
+  $('#fill-sug')?.addEventListener('click', () => {
+    const filled = [...tbody.rows].filter((tr) => (parseInt(tr.dataset.qty, 10) || 0) > 0).length;
+    const replace = filled ? confirm(`You've already entered ${filled} line${filled > 1 ? 's' : ''}.\n\nOK = replace everything with the suggested order\nCancel = only fill the empty lines`) : true;
+    let n = 0;
+    for (const tr of tbody.rows) {
+      const inp = tr.querySelector('input.qty'); if (!inp) continue;
+      const s = sug[tr.dataset.sku]?.qty || 0; const cur = parseInt(inp.value, 10) || 0;
+      const v = replace ? s : (cur || s);
+      if (v !== cur) { inp.value = v || ''; onQty(inp); n++; }
+    }
+    if ($('#only-usual')) { $('#only-usual').checked = true; filter(); }
+    toast(n ? `Filled in ${n} line${n > 1 ? 's' : ''}. Check them and adjust before you sign.` : 'Nothing to change');
+  });
   if (!editable) { $('#only-mine').checked = true; filter(); }
   $('#go-sign')?.addEventListener('click', async () => { await flush(); location.hash = 'sign/' + roundId; });
   $('#import')?.addEventListener('click', importExcel);
@@ -135,20 +265,24 @@ async function showOrder(roundId) {
   totals();
 }
 
-function rowHtml(it, qty, previous, editable) {
+function rowHtml(it, qty, previous, editable, sug) {
   const pack = parseInt(it.pack, 10) || 1;
   const prev = previous.qty[it.sku];
+  const sg = sug ? sug[it.sku] : null;
+  const arrow = sg ? ({ up: '<span class="trend up">▲</span>', down: '<span class="trend down">▼</span>', new: '<span class="trend new">new</span>' }[sg.trend] || '') : '';
+  const why = sg ? `Past ${sg.orders} order${sg.orders > 1 ? 's' : ''}, newest first: ${sg.history.join(', ')} cases. Suggested ${sg.qty || 'none'}.` : '';
   return `<tr data-sku="${esc(it.sku)}" data-price="${it.price}" data-pack="${pack}" data-qty="${qty}" data-flag="${it.flag_note ? 1 : ''}"
-      data-search="${esc((it.sku + ' ' + it.name).toLowerCase())}" class="${qty ? 'has-qty' : ''}">
+      data-search="${esc((it.sku + ' ' + it.name).toLowerCase())}" data-usual="${sg && (sg.qty || prev) ? 1 : ''}" class="${qty ? 'has-qty' : ''}">
     <td class="small muted">${esc(it.sku)}</td>
     <td>${esc(it.name)}${it.flag_note ? `<div><span class="badge flag" title="${esc(it.flag_note)}">May not be in final loading</span></div>` : ''}</td>
     <td class="small hide-sm">${esc(it.uom)}</td>
     <td class="num">${money(it.price)}</td>
-    ${previous.name ? `<td class="num muted hide-sm">${prev ? int(prev) : ''}</td>` : ''}
+    ${previous.name ? `<td class="num muted">${prev ? int(prev) : ''}</td>` : ''}
+    ${sug ? `<td class="num sug">${sg ? `<button type="button" class="link-btn" data-why="${esc(why)}" title="${esc(why)}">${sg.qty ? int(sg.qty) : '–'} ${arrow}</button>` : ''}</td>` : ''}
     <td class="num" style="white-space:nowrap">${editable
       ? `<button class="small hide-sm" data-step="-1" tabindex="-1" aria-label="One less">−</button> <input class="qty" type="number" inputmode="numeric" min="0" step="1" value="${qty || ''}" aria-label="Cases of ${esc(it.name)}"> <button class="small hide-sm" data-step="1" tabindex="-1" aria-label="One more">+</button>`
       : (qty ? int(qty) : '')}</td>
-    <td class="num units">${qty ? int(qty * pack) : ''}</td>
+    <td class="num units hide-sm">${qty ? int(qty * pack) : ''}</td>
     <td class="num total">${qty ? money(qty * it.price) : ''}</td>
     <td class="small hide-sm">${fmtDate(it.expected_arrival)}</td>
   </tr>`;

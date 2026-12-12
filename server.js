@@ -55,6 +55,13 @@ app.use('/api', (req, res, next) => {
 
 const requireUser = (req, res, next) => (req.user ? next() : res.status(401).json({ error: 'Please sign in' }));
 const requireAdmin = (req, res, next) => (req.user && req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Admins only' }));
+// wholesalers can only see and place orders once we've checked their business documents
+app.use('/api/my/rounds', (req, res, next) => {
+  if (req.user && req.user.role === 'wholesaler' && req.user.verification_status !== 'approved') {
+    return res.status(403).json({ error: 'Your business details need to be approved before you can order.', verification: req.user.verification_status });
+  }
+  next();
+});
 
 // ---------------- auth ----------------
 const attempts = new Map(); // ip -> {n, until}
@@ -181,6 +188,208 @@ function canSeeOrder(req, orderId) {
   return o && o.user_id === req.user.id;
 }
 
+// ---------------- business verification ----------------
+const DOC_KINDS = { business_license: 'Business license', resale_certificate: 'Resale certificate' };
+const MAX_DOC = 10 * 1024 * 1024;
+function sniffMime(buf) {
+  if (buf.length > 4 && buf.slice(0, 4).toString('latin1') === '%PDF') return 'application/pdf';
+  if (buf.length > 8 && buf[0] === 0x89 && buf.slice(1, 4).toString('latin1') === 'PNG') return 'image/png';
+  if (buf.length > 3 && buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff) return 'image/jpeg';
+  return null;
+}
+function normalizeWebsite(v) {
+  let t = String(v || '').trim();
+  if (!t) return null;
+  if (!/^https?:\/\//i.test(t)) t = 'https://' + t;
+  try { const u = new URL(t); if (!u.hostname.includes('.') || !['http:', 'https:'].includes(u.protocol)) return null; return u.href.replace(/\/$/, ''); } catch { return null; }
+}
+function docsFor(userId) {
+  return db.prepare('SELECT id, kind, filename, mime, size, uploaded_at FROM documents WHERE user_id = ? ORDER BY uploaded_at DESC, id DESC').all(userId);
+}
+function profileOf(userId) {
+  const u = db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, website, business_description, license_number,
+    resale_cert_number, resale_cert_state, resale_cert_expiry, verification_status, verification_note, submitted_at, reviewed_at
+    FROM users WHERE id = ?`).get(userId);
+  if (!u) throw new HttpError(404, 'Wholesaler not found');
+  const docs = docsFor(userId);
+  const latest = {};
+  for (const d of docs) if (!latest[d.kind]) latest[d.kind] = d;
+  return { ...u, documents: latest, document_history: docs };
+}
+const PROFILE_FIELDS = ['business_name', 'contact_name', 'email', 'phone', 'address', 'business_description', 'license_number', 'resale_cert_number', 'resale_cert_state', 'resale_cert_expiry'];
+
+app.get('/api/my/profile', requireUser, (req, res) => res.json(profileOf(req.user.id)));
+
+app.put('/api/my/profile', requireUser, wrap((req, res) => {
+  if (req.user.role !== 'wholesaler') throw new HttpError(400, 'Only wholesalers have a business profile');
+  if (req.user.verification_status === 'approved') throw new HttpError(400, 'Your business is already approved. Contact us to change these details.');
+  const b = req.body || {};
+  const website = b.website ? normalizeWebsite(b.website) : null;
+  if (b.website && !website) throw new HttpError(400, 'Please enter a valid website address, e.g. www.yourbusiness.com');
+  const vals = PROFILE_FIELDS.map((f) => (f in b ? strOrNull(b[f]) : req.user[f] ?? null));
+  if (!vals[0]) throw new HttpError(400, 'Business name is required');
+  db.prepare(`UPDATE users SET ${PROFILE_FIELDS.map((f) => f + ' = ?').join(', ')}, website = ? WHERE id = ?`).run(...vals, website, req.user.id);
+  res.json(profileOf(req.user.id));
+}));
+
+app.post('/api/my/documents', requireUser, express.raw({ type: '*/*', limit: '11mb' }), wrap((req, res) => {
+  if (req.user.role !== 'wholesaler') throw new HttpError(400, 'Only wholesalers upload documents');
+  if (req.user.verification_status === 'approved') throw new HttpError(400, 'Your business is already approved. Email us an updated document instead.');
+  const kind = String(req.query.kind || '');
+  if (!DOC_KINDS[kind]) throw new HttpError(400, 'Unknown document type');
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) throw new HttpError(400, 'No file received');
+  if (buf.length > MAX_DOC) throw new HttpError(400, 'That file is over 10 MB. Please upload a smaller PDF or photo.');
+  const mime = sniffMime(buf);
+  if (!mime) throw new HttpError(400, 'Please upload a PDF, JPG or PNG file.');
+  const filename = String(req.query.filename || 'document').replace(/[^\w .()-]/g, '').slice(0, 120) || 'document';
+  db.prepare('INSERT INTO documents (user_id, kind, filename, mime, size, data) VALUES (?, ?, ?, ?, ?, ?)').run(req.user.id, kind, filename, mime, buf.length, buf);
+  log(`${DOC_KINDS[kind]} uploaded by ${req.user.business_name || req.user.username}`, { user_id: req.user.id });
+  res.json(profileOf(req.user.id));
+}));
+
+function sendDoc(res, d) {
+  res.setHeader('Content-Type', d.mime);
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Content-Disposition', `inline; filename="${d.filename.replace(/"/g, '')}"`);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.end(d.data);
+}
+app.get('/api/my/documents/:id', requireUser, wrap((req, res) => {
+  const d = db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!d) throw new HttpError(404, 'Document not found');
+  sendDoc(res, d);
+}));
+
+app.post('/api/my/verification/submit', requireUser, wrap((req, res) => {
+  if (req.user.role !== 'wholesaler') throw new HttpError(400, 'Only wholesalers submit verification');
+  if (req.user.verification_status === 'approved') return res.json(profileOf(req.user.id));
+  const p = profileOf(req.user.id);
+  const missing = [];
+  if (!p.website) missing.push('your website');
+  if (!p.business_description || p.business_description.length < 20) missing.push('a short description of your business (at least 20 characters)');
+  if (!p.documents.business_license) missing.push('your business license');
+  if (!p.documents.resale_certificate) missing.push('your resale certificate');
+  if (missing.length) throw new HttpError(400, 'Please add ' + missing.join(', ') + '.');
+  db.prepare("UPDATE users SET verification_status = 'pending', submitted_at = datetime('now'), verification_note = NULL WHERE id = ?").run(req.user.id);
+  log(`Business documents submitted for review: ${p.business_name}`, { user_id: req.user.id });
+  res.json(profileOf(req.user.id));
+}));
+
+// admin review
+app.get('/api/admin/wholesalers/:id/profile', requireAdmin, wrap((req, res) => res.json(profileOf(req.params.id))));
+app.get('/api/admin/documents/:id', requireAdmin, wrap((req, res) => {
+  const d = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
+  if (!d) throw new HttpError(404, 'Document not found');
+  sendDoc(res, d);
+}));
+app.post('/api/admin/wholesalers/:id/verify', requireAdmin, wrap((req, res) => {
+  const b = req.body || {};
+  const decision = { approve: 'approved', reject: 'rejected', reopen: 'not_submitted' }[b.decision];
+  if (!decision) throw new HttpError(400, 'Choose approve or reject');
+  if (decision === 'rejected' && !strOrNull(b.note)) throw new HttpError(400, 'Tell the wholesaler what needs fixing');
+  const r = db.prepare(`UPDATE users SET verification_status = ?, verification_note = ?, reviewed_at = datetime('now') WHERE id = ? AND role = 'wholesaler'`)
+    .run(decision, strOrNull(b.note), req.params.id);
+  if (!r.changes) throw new HttpError(404, 'Wholesaler not found');
+  const w = db.prepare('SELECT business_name FROM users WHERE id = ?').get(req.params.id);
+  log(`Business verification ${decision === 'not_submitted' ? 'reopened' : decision}: ${w.business_name}${b.note ? ' — ' + b.note : ''}`, { user_id: Number(req.params.id) });
+  res.json(profileOf(req.params.id));
+}));
+
+// ---------------- order history & suggestions ----------------
+// Every past order for a wholesaler, newest first: orders placed here (signed or later) plus uploaded history.
+function historyFor(userId, excludeRoundId = null) {
+  const out = [];
+  const portal = db.prepare(`SELECT o.id, r.name, COALESCE(substr(o.signed_at, 1, 10), substr(o.updated_at, 1, 10)) AS d
+    FROM orders o JOIN rounds r ON r.id = o.round_id WHERE o.user_id = ? AND o.status != 'draft' AND o.round_id IS NOT ?`).all(userId, excludeRoundId);
+  const pl = db.prepare('SELECT sku, COALESCE(final_qty, qty) q FROM order_lines WHERE order_id = ?');
+  for (const o of portal) {
+    const qty = {}; for (const l of pl.all(o.id)) if (l.q > 0) qty[l.sku] = l.q;
+    out.push({ source: 'portal', id: o.id, date: o.d, label: o.name, qty });
+  }
+  const up = db.prepare('SELECT id, order_date, label FROM history_orders WHERE user_id = ?').all(userId);
+  const hl = db.prepare('SELECT sku, qty FROM history_lines WHERE history_id = ?');
+  for (const h of up) {
+    const qty = {}; for (const l of hl.all(h.id)) if (l.qty > 0) qty[l.sku] = (qty[l.sku] || 0) + l.qty;
+    out.push({ source: 'upload', id: h.id, date: h.order_date, label: h.label || 'Previous order', qty });
+  }
+  out.sort((a, b) => (b.date || '').localeCompare(a.date || '') || b.id - a.id);
+  return out;
+}
+
+// Suggested cases per item from the last few orders (newest weighted most, then blended with the latest order).
+// An item is suggested only if it was on the latest order or on at least half of the recent orders,
+// so lines they've stopped buying fade out.
+const SUGGEST_ORDERS = 4;
+function suggestionsFrom(history) {
+  const recent = history.slice(0, SUGGEST_ORDERS);
+  const n = recent.length;
+  const out = {};
+  if (!n) return out;
+  const skus = new Set(recent.flatMap((h) => Object.keys(h.qty)));
+  for (const sku of skus) {
+    const qs = recent.map((h) => h.qty[sku] || 0);            // newest first
+    const times = qs.filter((q) => q > 0).length;
+    let wsum = 0, tot = 0;
+    qs.forEach((q, i) => { const w = n - i; wsum += w; tot += w * q; });
+    const wavg = tot / wsum;
+    const keep = qs[0] > 0 || times * 2 >= n;
+    let trend = 'steady';
+    if (n >= 2) {
+      const older = qs.slice(1).reduce((a, b) => a + b, 0) / (n - 1);
+      if (qs[0] === 0) trend = 'down';
+      else if (older === 0) trend = 'new';
+      else if (qs[0] >= older * 1.15) trend = 'up';
+      else if (qs[0] <= older * 0.85) trend = 'down';
+    }
+    // lean halfway towards the latest order so rising or falling demand shows up in the suggestion
+    const base = qs[0] > 0 ? (wavg + qs[0]) / 2 : wavg;
+    out[sku] = { qty: keep ? Math.max(1, Math.round(base)) : 0, trend, history: qs, times, orders: n };
+  }
+  return out;
+}
+
+app.get('/api/admin/wholesalers/:id/history', requireAdmin, wrap((req, res) => {
+  const h = historyFor(Number(req.params.id));
+  res.json(h.map((o) => ({ source: o.source, id: o.id, date: o.date, label: o.label, lines: Object.keys(o.qty).length, cases: Object.values(o.qty).reduce((a, b) => a + b, 0) })));
+}));
+
+// Upload a previous order (or a sales history export) for one wholesaler.
+// Needs an item number column and a quantity column; a date column splits the file into one order per date.
+app.post('/api/admin/wholesalers/:id/history', requireAdmin, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
+  const w = db.prepare("SELECT id, business_name FROM users WHERE id = ? AND role = 'wholesaler'").get(req.params.id);
+  if (!w) throw new HttpError(404, 'Wholesaler not found');
+  const parsed = await parseHistory(req.body);
+  const fallbackDate = /^\d{4}-\d{2}-\d{2}$/.test(String(req.query.date || '')) ? String(req.query.date) : null;
+  const label = strOrNull(req.query.label);
+  const groups = new Map();
+  let undated = 0;
+  for (const r of parsed.rows) {
+    const d = r.date || fallbackDate;
+    if (!d) { undated++; continue; }
+    if (!groups.has(d)) groups.set(d, new Map());
+    const g = groups.get(d); const cur = g.get(r.sku) || { name: r.name, qty: 0 }; cur.qty += r.qty; g.set(r.sku, cur);
+  }
+  if (!groups.size) throw new HttpError(400, undated ? 'Pick the date of this order (the file has no date column).' : 'No ordered quantities found. The sheet needs an "Item Number" column and a quantity column such as "Order", "Qty" or "Cases".');
+  const insH = db.prepare('INSERT INTO history_orders (user_id, order_date, label) VALUES (?, ?, ?)');
+  const insL = db.prepare('INSERT INTO history_lines (history_id, sku, name, qty) VALUES (?, ?, ?, ?)');
+  let lines = 0;
+  db.transaction(() => {
+    for (const [d, g] of groups) {
+      const h = insH.run(w.id, d, label || (groups.size > 1 ? `Order ${d}` : 'Previous order')).lastInsertRowid;
+      for (const [sku, v] of g) { insL.run(h, sku, v.name || null, v.qty); lines++; }
+    }
+  })();
+  log(`Order history uploaded for ${w.business_name}: ${groups.size} order(s), ${lines} lines`, { user_id: w.id });
+  res.json({ orders: groups.size, lines, skipped_undated: undated, qty_column: parsed.qtyColumn, date_column: parsed.dateColumn });
+}));
+
+app.delete('/api/admin/history/:id', requireAdmin, wrap((req, res) => {
+  const r = db.prepare('DELETE FROM history_orders WHERE id = ?').run(req.params.id);
+  if (!r.changes) throw new HttpError(404, 'Not found');
+  res.json({ ok: true });
+}));
+
 // ---------------- wholesaler API ----------------
 app.get('/api/my/rounds', requireUser, (req, res) => {
   const rows = db.prepare(`SELECT r.*, o.id AS order_id, o.status AS order_status, o.po_number, o.invoice_number,
@@ -199,7 +408,16 @@ app.get('/api/my/rounds/:id', requireUser, wrap((req, res) => {
     FROM round_items WHERE round_id = ? AND active = 1 ORDER BY sort`).all(round.expected_arrival, round.id);
   const lines = {};
   if (o) for (const l of db.prepare('SELECT sku, qty FROM order_lines WHERE order_id = ?').all(o.id)) lines[l.sku] = l.qty;
-  res.json({ round, order: o || null, items, lines, previous: previousQtys(round.id, req.user.id), editable: isEditable(round, o) });
+  const history = historyFor(req.user.id, round.id);
+  const last = history[0];
+  const previous = last ? { name: last.label, date: last.date, qty: last.qty } : { name: null, qty: {} };
+  const onForm = new Set(items.map((i) => i.sku));
+  const sugAll = suggestionsFrom(history);
+  const suggestions = {}; const notOnForm = [];
+  for (const [sku, v] of Object.entries(sugAll)) { if (onForm.has(sku)) suggestions[sku] = v; else if (v.qty) notOnForm.push(sku); }
+  res.json({ round, order: o || null, items, lines, previous, suggestions,
+    history: history.slice(0, SUGGEST_ORDERS).map((h) => ({ date: h.date, label: h.label })), not_on_form: notOnForm.length,
+    editable: isEditable(round, o) });
 }));
 
 function isEditable(round, o) {
@@ -313,6 +531,8 @@ app.get('/api/admin/activity', requireAdmin, (req, res) => {
 // ---------------- admin: wholesalers ----------------
 app.get('/api/admin/wholesalers', requireAdmin, (req, res) => {
   res.json(db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, account_code, active, created_at,
+    website, verification_status, submitted_at, reviewed_at, resale_cert_expiry,
+    (SELECT COUNT(*) FROM history_orders WHERE user_id = users.id) + (SELECT COUNT(*) FROM orders WHERE user_id = users.id AND status != 'draft') AS history_orders,
     (SELECT MAX(expires) FROM sessions WHERE user_id = users.id) AS last_session
     FROM users WHERE role = 'wholesaler' ORDER BY business_name COLLATE NOCASE`).all());
 });
@@ -776,6 +996,49 @@ async function parseTemplate(buf) {
       price: cols.price ? round2(num(row.getCell(cols.price).value)) : (priceMap.has(normSku(sku)) ? priceMap.get(normSku(sku)) : null), note, order: cols.order ? Math.max(0, Math.round(num(row.getCell(cols.order).value))) : 0 });
   }
   return { rows, notes, priceSource };
+}
+async function parseHistory(buf) {
+  if (!buf || !buf.length) throw new HttpError(400, 'No file received');
+  const wb = new ExcelJS.Workbook();
+  try { await wb.xlsx.load(buf); } catch { throw new HttpError(400, 'That file could not be read. Please upload an .xlsx file.'); }
+  const txt = (v) => { if (v == null) return ''; if (v instanceof Date) return v.toISOString(); if (typeof v === 'object') { if (v.richText) return v.richText.map((t) => t.text).join(''); if ('result' in v) return String(v.result ?? ''); if (v.text) return String(v.text); } return String(v); };
+  const num = (v) => { if (v && typeof v === 'object' && 'result' in v) v = v.result; const n = Number(String(v ?? '').replace(/[^0-9.\-]/g, '')); return Number.isFinite(n) ? n : 0; };
+  const toDate = (v) => {
+    if (v && typeof v === 'object' && 'result' in v) v = v.result;
+    if (v instanceof Date && !isNaN(v)) return v.toISOString().slice(0, 10);
+    if (typeof v === 'number' && v > 20000 && v < 80000) return new Date(Math.round((v - 25569) * 864e5)).toISOString().slice(0, 10);
+    const t = String(v ?? '').trim(); if (!t) return null;
+    let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/); if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+    m = t.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/); if (m) { const y = m[3].length === 2 ? '20' + m[3] : m[3]; return `${y}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; }
+    const d = new Date(t); return isNaN(d) ? null : d.toISOString().slice(0, 10);
+  };
+  const QTY = ['order', 'orders', 'qty', 'quantity', 'cases', 'qty ordered', 'quantity ordered', 'order qty', 'cases ordered', 'ordered', 'qty (cases)', 'confirmed cases', 'cases shipped', 'qty shipped', 'quantity shipped'];
+  const DATE = ['date', 'order date', 'invoice date', 'ship date', 'po date', 'shipped date'];
+  for (const ws of wb.worksheets) {
+    let hdr = 0, cols = {};
+    for (let r = 1; r <= Math.min(30, ws.rowCount) && !hdr; r++) {
+      const map = {};
+      ws.getRow(r).eachCell((cell, cn) => {
+        const t = txt(cell.value).trim().toLowerCase().replace(/\s+/g, ' ');
+        if (['item number', 'item no', 'item #', 'item', 'sku', 'product code', 'item code'].includes(t) && !map.sku) map.sku = cn;
+        else if (['item name', 'description', 'product', 'product name', 'item description'].includes(t) && !map.name) map.name = cn;
+        else if (QTY.includes(t) && !map.qty) { map.qty = cn; map.qtyName = t; }
+        else if (DATE.includes(t) && !map.date) { map.date = cn; map.dateName = t; }
+      });
+      if (map.sku && map.qty) { hdr = r; cols = map; }
+    }
+    if (!hdr) continue;
+    const rows = [];
+    for (let r = hdr + 1; r <= ws.rowCount; r++) {
+      const row = ws.getRow(r);
+      const sku = normSku(txt(row.getCell(cols.sku).value));
+      const qty = Math.round(num(row.getCell(cols.qty).value));
+      if (!sku || !(qty > 0)) continue;
+      rows.push({ sku, qty, name: cols.name ? txt(row.getCell(cols.name).value).trim() : '', date: cols.date ? toDate(row.getCell(cols.date).value) : null });
+    }
+    return { rows, qtyColumn: cols.qtyName, dateColumn: cols.dateName || null };
+  }
+  throw new HttpError(400, 'Could not find the columns. The sheet needs an "Item Number" column and a quantity column such as "Order", "Qty" or "Cases".');
 }
 const normSku = (v) => String(v ?? '').trim().replace(/\.0+$/, '');
 

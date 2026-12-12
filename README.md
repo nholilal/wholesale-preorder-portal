@@ -78,3 +78,19 @@ Before you open a round, click **Reload prices from Excel** on the round and upl
 Prices come from the form's price column or, if it has none, from the sheet with "Item Number" and
 "Regular Price for UOM 1" (the item export, e.g. Sheet2). Unsigned orders move to the new prices; signed POs
 keep the prices they were signed at. Products with no price in the file keep their old price and are listed.
+
+## Business verification
+
+New wholesalers must add their website and a short business description, and upload a business license and a
+resale certificate (PDF, JPG or PNG, up to 10 MB) before they can see or place orders. Review them under
+**Wholesaler logins → Review**, then Approve or Ask for changes (with a note they'll see). Documents are stored in the
+database, so use a paid plan with a disk before taking real customers.
+
+## Order history and suggested orders
+
+Under **Wholesaler logins → Order history**, upload a previous order: any Excel file with an Item Number column and a
+quantity column (Order, Qty, Cases…), such as a filled-in pre-order form. A Date column (e.g. a sales history export)
+splits the file into one order per date. Orders signed in the portal are added automatically.
+The order form shows the wholesaler's **last order** next to each line, plus a **suggested** quantity from their last
+4 orders (newest weighted most, blended with the latest order). Items they've stopped buying drop off, and a button
+fills in the suggested order for them to adjust.
