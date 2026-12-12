@@ -1,0 +1,73 @@
+# Wholesale Pre-Order Portal
+
+An online version of your Wholesale Pre-Order Form. Wholesalers sign in with the username and password you give them, fill in their order, and sign a purchase order. You consolidate every order, record what you ordered and received, resolve differences, confirm each wholesaler's final order with best-before dates, and invoice them with shipping.
+
+It comes loaded with the 729 products from your master template.
+
+---
+
+## How it works
+
+### Wholesalers (portal at `/portal`)
+1. **Sign in** with the username and password you issued. Each wholesaler sees only their own orders.
+2. **Fill in the order form.** You can search, use + / − buttons, show only the items on your order, or hide "possibly discontinued" lines. The order shows cases, units (cases × pack), estimated value and the expected arrival date. Changes save automatically. There are also:
+   - **Copy last order**, which fills in the quantities from their previous round (like the "What is on your January preorder?" column).
+   - **Upload filled Excel form**: if they still fill in the old spreadsheet, the ORDER column is read in.
+3. **Review & sign the PO.** They accept the terms and conditions, type their name, and draw a signature. This creates a numbered PO (PO-1001, …) that they can print or save as PDF. They can change the order until the due date, but they have to sign again after any change.
+4. **Final order confirmation.** Once you confirm, they see ordered vs confirmed quantities, the difference and the reason, **best-before dates**, the delivery date and the expected invoice total.
+5. **Invoice.** They can view, print and download the invoice.
+
+### You (back office at `/admin`)
+| Tab | What you do there |
+|---|---|
+| **Order rounds** | Create a round (e.g. "April order arriving end of June"), set the due date, the expected arrival and the important notes. Import products from your Excel template. Open the round for orders and close it on the due date. |
+| **Consolidated order & receiving** | All signed orders added together, with one column per wholesaler. For each product: qty to order, **supplier status** (not yet ordered / ordered / not available / cancelled), ordered date, **qty received**, **source** (supplier / purchased by us / both), received date, **difference**, **suggested action**, **action taken**, notes, resolved, **best-before date** and expected arrival. Use **Allocate received stock** to share short stock pro-rata, or click a product to set each wholesaler's quantity by hand. Exports go to Excel (the consolidated sheet and the supplier order). |
+| **Wholesaler orders & invoices** | One row per wholesaler: PO status, lines still to allocate, delivery date, goods value, a **Shipping** column, tax, invoice total, invoice number and paid. Buttons: **Lines** (adjust quantities, invoice prices or the message), **Confirm final**, **Invoice**. There is an Excel invoice register too. |
+| **Wholesaler logins** | Add a wholesaler. You choose the username, and the password can be generated or typed in. You get a ready-to-send message with their login. You can reset passwords and disable accounts. |
+| **Settings & terms** | Company details, currency, tax rate, payment days, bank details, PO and invoice numbering, and the **terms and conditions** text. |
+| **Activity** | Log of signings, confirmations, invoices, etc. |
+
+Suggested actions for differences: allocate in full, share pro-rata, purchase locally to cover the shortfall, claim credit from the supplier, back-order to the next round, offer a substitute, cancel the line, hold the surplus as stock, offer the surplus to wholesalers, or return the surplus.
+
+Prices: the PO uses the price at the time of ordering. If prices change (tariffs, exchange rate), edit the price in the consolidated sheet. The invoice uses the current price, or a per-line override you set under **Lines**.
+
+---
+
+## Put it online (Render, about 15 minutes)
+
+You need a GitHub account and a Render account (render.com). The Starter plan plus a 1 GB disk costs about $7–8/month. The disk keeps your orders safe between restarts.
+
+1. Create a **private** GitHub repository and upload everything in this folder **except** `node_modules` and `data`.
+2. In Render, choose **New → Blueprint**, then connect the repository. Render reads `render.yaml`.
+3. When asked, enter an **ADMIN_PASSWORD** (at least 8 characters). Your admin username is `admin`.
+4. Click **Apply**. After the build finishes you get a web address like `https://wholesale-preorder-portal.onrender.com`.
+5. Sign in at `/login` as `admin`. Then:
+   - **Settings & terms**: enter your company details, currency and bank details, and **review the terms** (have your lawyer check them).
+   - **Order rounds**: rename the round, set the due date and expected arrival, then set the status to **Open**.
+   - **Wholesaler logins**: add each wholesaler and send them their login message.
+6. Optional: add your own domain (e.g. `orders.yourcompany.com`) under Render → Settings → Custom Domains.
+
+### Email notifications (optional)
+Without email set up, everything still works: wholesalers see their documents when they sign in. To send emails automatically (PO signed, final order confirmed, invoice issued), add these environment variables in Render:
+
+```
+SMTP_HOST, SMTP_PORT (587), SMTP_USER, SMTP_PASS, MAIL_FROM, ADMIN_EMAIL, PUBLIC_URL (your web address)
+```
+Any SMTP provider works (Google Workspace, Microsoft 365, SendGrid, Mailgun, Brevo…).
+
+### Backups
+All data is in one SQLite file: `portal.db` in the data folder (`/var/data` on Render). Download it now and then from Render's **Shell** tab, or turn on disk snapshots.
+
+### Other ways to run it
+- **Your own computer or server:** install Node.js 20+, then `npm install` and `ADMIN_PASSWORD=yourpassword npm start`. Open http://localhost:3000.
+- **Docker:** `docker build -t portal . && docker run -p 3000:3000 -v portal-data:/data -e ADMIN_PASSWORD=yourpassword portal`
+
+If you don't set ADMIN_PASSWORD, a random password is printed in the server log on first start.
+
+---
+
+## Security notes
+- Passwords are stored hashed (scrypt). Sessions last 14 days. Login is locked for 10 minutes after repeated failed attempts.
+- Wholesalers can only reach their own orders and documents. Admin pages and data need an admin login.
+- Every signed PO stores the signer's name, the drawn signature, the time, the IP address and a copy of the terms as they were at signing.
+- Always run it over HTTPS (Render does this for you).

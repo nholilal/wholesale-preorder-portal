@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Sign in — Wholesale Pre-Orders</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<div class="login-wrap">
+  <form class="card login-card stack" id="f">
+    <div>
+      <h1>Wholesale Pre-Orders</h1>
+      <p class="muted small" style="margin:0">Sign in with the username and password we gave you.</p>
+    </div>
+    <label class="field">Username<input name="username" autocomplete="username" autocapitalize="none" required autofocus></label>
+    <label class="field">Password<input name="password" type="password" autocomplete="current-password" required></label>
+    <div id="err" class="notice bad hidden"></div>
+    <button class="primary" style="width:100%;justify-content:center">Sign in</button>
+    <p class="muted small" style="margin:0">Forgot your password? Contact us and we'll reset it.</p>
+  </form>
+</div>
+<script src="/common.js"></script>
+<script>
+$('#f').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  $('#err').classList.add('hidden');
+  try {
+    const r = await api('/api/login', { method: 'POST', body: { username: e.target.username.value, password: e.target.password.value } });
+    const next = new URLSearchParams(location.search).get('next');
+    location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : (r.role === 'admin' ? '/admin' : '/portal');
+  } catch (err) { $('#err').textContent = err.message; $('#err').classList.remove('hidden'); }
+});
+</script>
+</body>
+</html>

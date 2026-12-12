@@ -1,0 +1,751 @@
+// Wholesale Pre-Order Portal — server
+const path = require('path');
+const crypto = require('crypto');
+const express = require('express');
+const ExcelJS = require('exceljs');
+const { db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems } = require('./db');
+const mail = require('./mail');
+
+seed();
+
+const app = express();
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '2mb' }));
+
+const SESSION_DAYS = 14;
+const COOKIE = 'wpp_session';
+const isProd = process.env.NODE_ENV === 'production';
+
+// ---------------- helpers ----------------
+const today = () => new Date().toISOString().slice(0, 10);
+const nowIso = () => new Date().toISOString();
+const round2 = (n) => Math.round((Number(n) || 0) * 100) / 100;
+const intOrNull = (v) => (v === '' || v == null ? null : Math.max(0, parseInt(v, 10) || 0));
+const strOrNull = (v) => (v === '' || v == null ? null : String(v).trim());
+class HttpError extends Error { constructor(status, msg) { super(msg); this.status = status; } }
+const wrap = (fn) => (req, res, next) => { try { const r = fn(req, res, next); if (r && r.catch) r.catch(next); } catch (e) { next(e); } };
+
+function parseCookies(req) {
+  const out = {};
+  (req.headers.cookie || '').split(';').forEach((p) => { const i = p.indexOf('='); if (i > 0) out[p.slice(0, i).trim()] = decodeURIComponent(p.slice(i + 1).trim()); });
+  return out;
+}
+function setSessionCookie(res, token, maxAgeSec) {
+  res.setHeader('Set-Cookie', `${COOKIE}=${token}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}${isProd ? '; Secure' : ''}`);
+}
+
+// session loader
+app.use((req, res, next) => {
+  const token = parseCookies(req)[COOKIE];
+  if (token) {
+    const row = db.prepare('SELECT s.expires, u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?').get(token);
+    if (row && row.expires > Date.now() && row.active) { delete row.pw_hash; req.user = row; req.token = token; }
+  }
+  next();
+});
+
+// basic CSRF guard: state-changing API calls must be same-origin JSON / fetch
+app.use('/api', (req, res, next) => {
+  if (['POST', 'PUT', 'DELETE', 'PATCH'].includes(req.method)) {
+    if (req.get('X-Requested-With') !== 'portal') return res.status(403).json({ error: 'Bad request origin' });
+  }
+  next();
+});
+
+const requireUser = (req, res, next) => (req.user ? next() : res.status(401).json({ error: 'Please sign in' }));
+const requireAdmin = (req, res, next) => (req.user && req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Admins only' }));
+
+// ---------------- auth ----------------
+const attempts = new Map(); // ip -> {n, until}
+app.post('/api/login', wrap((req, res) => {
+  const ip = req.ip;
+  const a = attempts.get(ip) || { n: 0, until: 0 };
+  if (a.until > Date.now()) throw new HttpError(429, 'Too many attempts. Try again in a few minutes.');
+  const { username, password } = req.body || {};
+  const u = db.prepare('SELECT * FROM users WHERE username = ?').get(String(username || '').trim());
+  if (!u || !u.active || !verifyPassword(password || '', u.pw_hash)) {
+    a.n += 1; if (a.n >= 8) { a.until = Date.now() + 10 * 60 * 1000; a.n = 0; }
+    attempts.set(ip, a);
+    throw new HttpError(401, 'Username or password is incorrect');
+  }
+  attempts.delete(ip);
+  const token = crypto.randomBytes(32).toString('hex');
+  db.prepare('INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)').run(token, u.id, Date.now() + SESSION_DAYS * 864e5);
+  db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
+  setSessionCookie(res, token, SESSION_DAYS * 86400);
+  res.json({ role: u.role });
+}));
+
+app.post('/api/logout', (req, res) => {
+  if (req.token) db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
+  setSessionCookie(res, '', 0);
+  res.json({ ok: true });
+});
+
+app.get('/api/me', requireUser, (req, res) => {
+  const s = getSettings();
+  res.json({ user: req.user, company: publicCompany(s) });
+});
+
+app.post('/api/me/password', requireUser, wrap((req, res) => {
+  const { current, next: nw } = req.body || {};
+  const u = db.prepare('SELECT * FROM users WHERE id = ?').get(req.user.id);
+  if (!verifyPassword(current || '', u.pw_hash)) throw new HttpError(400, 'Current password is incorrect');
+  if (!nw || String(nw).length < 8) throw new HttpError(400, 'New password must be at least 8 characters');
+  db.prepare('UPDATE users SET pw_hash = ? WHERE id = ?').run(hashPassword(nw), u.id);
+  db.prepare('DELETE FROM sessions WHERE user_id = ? AND token != ?').run(u.id, req.token);
+  res.json({ ok: true });
+}));
+
+function publicCompany(s) {
+  return { name: s.company_name, address: s.company_address, email: s.company_email, phone: s.company_phone,
+    tax_id: s.company_tax_id, currency: s.currency, tax_rate: Number(s.tax_rate) || 0, tax_label: s.tax_label,
+    payment_days: Number(s.payment_days) || 14, payment_instructions: s.payment_instructions, notice: s.portal_notice };
+}
+
+// ---------------- shared data builders ----------------
+function getRound(id) {
+  const r = db.prepare('SELECT * FROM rounds WHERE id = ?').get(id);
+  if (!r) throw new HttpError(404, 'Order round not found');
+  return r;
+}
+function getOrCreateOrder(roundId, userId) {
+  let o = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(roundId, userId);
+  if (!o) {
+    const id = db.prepare('INSERT INTO orders (round_id, user_id) VALUES (?, ?)').run(roundId, userId).lastInsertRowid;
+    o = db.prepare('SELECT * FROM orders WHERE id = ?').get(id);
+  }
+  return o;
+}
+function previousQtys(roundId, userId) {
+  const prev = db.prepare(`SELECT o.id, r.name FROM orders o JOIN rounds r ON r.id = o.round_id
+    WHERE o.user_id = ? AND o.round_id < ? AND o.status != 'draft' ORDER BY o.round_id DESC LIMIT 1`).get(userId, roundId);
+  if (!prev) return { name: null, qty: {} };
+  const qty = {};
+  for (const l of db.prepare('SELECT sku, COALESCE(final_qty, qty) q FROM order_lines WHERE order_id = ?').all(prev.id)) qty[l.sku] = l.q;
+  return { name: prev.name, qty };
+}
+
+// Everything needed to render a PO, a confirmation, or an invoice
+function orderDoc(orderId) {
+  const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
+  if (!o) throw new HttpError(404, 'Order not found');
+  const round = getRound(o.round_id);
+  const w = db.prepare('SELECT id, username, business_name, contact_name, email, phone, address, account_code FROM users WHERE id = ?').get(o.user_id);
+  const lines = db.prepare(`SELECT l.*, i.name, i.pack, i.uom, i.flag_note, i.price AS current_price,
+      COALESCE(i.expected_arrival, ?) AS expected_arrival, i.bb_date, i.received_date, i.supplier_status, i.action, i.action_notes, i.sort
+    FROM order_lines l JOIN round_items i ON i.round_id = ? AND i.sku = l.sku
+    WHERE l.order_id = ? ORDER BY i.sort`).all(round.expected_arrival, o.round_id, o.id);
+  const s = getSettings();
+  const taxRate = Number(s.tax_rate) || 0;
+  let poTotal = 0, cases = 0, units = 0, finalCases = 0, finalUnits = 0, invSub = 0;
+  for (const l of lines) {
+    const pack = parseInt(l.pack, 10) || 1;
+    l.units = l.qty * pack;
+    l.line_total = round2(l.qty * l.unit_price);
+    poTotal += l.line_total; cases += l.qty; units += l.units;
+    if (l.final_qty != null) {
+      l.final_units = l.final_qty * pack;
+      l.difference = l.final_qty - l.qty;
+      const price = l.invoice_price ?? l.current_price;
+      l.final_price = price;
+      l.final_total = round2(l.final_qty * price);
+      finalCases += l.final_qty; finalUnits += l.final_units; invSub += l.final_total;
+    }
+    l.reason = reasonFor(l);
+  }
+  const shipping = round2(o.shipping_cost);
+  const tax = round2((invSub + shipping) * taxRate / 100);
+  return {
+    order: o, round, wholesaler: w, lines, company: publicCompany(s),
+    terms: o.terms_snapshot || termsText(),
+    totals: { po_total: round2(poTotal), cases, units, final_cases: finalCases, final_units: finalUnits,
+      subtotal: round2(invSub), shipping, tax_rate: taxRate, tax, total: round2(invSub + shipping + tax) },
+  };
+}
+
+function reasonFor(l) {
+  if (l.final_qty == null) return '';
+  if (l.final_qty === l.qty) return '';
+  if (l.supplier_status === 'not_available') return 'Not available from supplier';
+  if (l.supplier_status === 'cancelled') return 'Line cancelled';
+  if (l.line_note) return l.line_note;
+  if (l.final_qty < l.qty) return 'Short supplied — stock shared across wholesalers';
+  return 'Extra stock allocated';
+}
+
+function canSeeOrder(req, orderId) {
+  if (req.user.role === 'admin') return true;
+  const o = db.prepare('SELECT user_id FROM orders WHERE id = ?').get(orderId);
+  return o && o.user_id === req.user.id;
+}
+
+// ---------------- wholesaler API ----------------
+app.get('/api/my/rounds', requireUser, (req, res) => {
+  const rows = db.prepare(`SELECT r.*, o.id AS order_id, o.status AS order_status, o.po_number, o.invoice_number,
+      (SELECT COALESCE(SUM(qty),0) FROM order_lines WHERE order_id = o.id) AS cases
+    FROM rounds r LEFT JOIN orders o ON o.round_id = r.id AND o.user_id = ?
+    WHERE r.status IN ('open','closed','complete') AND (r.status = 'open' OR o.id IS NOT NULL)
+    ORDER BY r.id DESC`).all(req.user.id);
+  res.json(rows);
+});
+
+app.get('/api/my/rounds/:id', requireUser, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  if (round.status === 'draft' && req.user.role !== 'admin') throw new HttpError(404, 'Order round not found');
+  const o = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, req.user.id);
+  const items = db.prepare(`SELECT sku, name, pack, uom, price, flag_note, COALESCE(expected_arrival, ?) AS expected_arrival
+    FROM round_items WHERE round_id = ? AND active = 1 ORDER BY sort`).all(round.expected_arrival, round.id);
+  const lines = {};
+  if (o) for (const l of db.prepare('SELECT sku, qty FROM order_lines WHERE order_id = ?').all(o.id)) lines[l.sku] = l.qty;
+  res.json({ round, order: o || null, items, lines, previous: previousQtys(round.id, req.user.id), editable: isEditable(round, o) });
+}));
+
+function isEditable(round, o) {
+  if (round.status !== 'open') return false;
+  if (round.due_date && today() > round.due_date) return false;
+  if (o && ['confirmed', 'invoiced'].includes(o.status)) return false;
+  return true;
+}
+
+app.put('/api/my/rounds/:id/lines', requireUser, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const existing = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, req.user.id);
+  if (!isEditable(round, existing)) throw new HttpError(400, 'This order can no longer be changed. Contact us if you need to make a change.');
+  const lines = (req.body && req.body.lines) || {};
+  const o = existing || getOrCreateOrder(round.id, req.user.id);
+  const priceOf = db.prepare('SELECT price FROM round_items WHERE round_id = ? AND sku = ? AND active = 1');
+  const up = db.prepare(`INSERT INTO order_lines (order_id, sku, qty, unit_price) VALUES (?, ?, ?, ?)
+    ON CONFLICT(order_id, sku) DO UPDATE SET qty = excluded.qty, unit_price = excluded.unit_price`);
+  const del = db.prepare('DELETE FROM order_lines WHERE order_id = ? AND sku = ?');
+  let unsigned = false;
+  db.transaction(() => {
+    for (const [sku, raw] of Object.entries(lines)) {
+      const q = Math.max(0, Math.min(100000, parseInt(raw, 10) || 0));
+      const item = priceOf.get(round.id, sku);
+      if (!item) continue;
+      if (q === 0) del.run(o.id, sku); else up.run(o.id, sku, q, item.price);
+    }
+    if (o.status === 'signed') { // any change after signing needs a new signature
+      db.prepare("UPDATE orders SET status='draft', signed_at=NULL, signature=NULL, updated_at=datetime('now') WHERE id = ?").run(o.id);
+      unsigned = true;
+    } else db.prepare("UPDATE orders SET updated_at=datetime('now') WHERE id = ?").run(o.id);
+  })();
+  if (unsigned) log('Order changed after signing — signature cleared', { user_id: req.user.id, order_id: o.id, round_id: round.id });
+  res.json({ ok: true, unsigned, order_id: o.id });
+}));
+
+app.put('/api/my/rounds/:id/details', requireUser, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const o = getOrCreateOrder(round.id, req.user.id);
+  if (!isEditable(round, o)) throw new HttpError(400, 'This order can no longer be changed.');
+  db.prepare('UPDATE orders SET customer_ref = ?, wholesaler_notes = ? WHERE id = ?')
+    .run(strOrNull(req.body.customer_ref), strOrNull(req.body.wholesaler_notes), o.id);
+  res.json({ ok: true });
+}));
+
+// wholesaler uploads their filled-in Excel order form to prefill quantities
+app.post('/api/my/rounds/:id/import', requireUser, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
+  const parsed = await parseTemplate(req.body);
+  const qty = {};
+  for (const p of parsed.rows) if (p.order > 0) qty[p.sku] = p.order;
+  res.json({ lines: qty, count: Object.keys(qty).length });
+}));
+
+app.post('/api/my/rounds/:id/sign', requireUser, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const o = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, req.user.id);
+  if (!o) throw new HttpError(400, 'Add some items to your order first');
+  if (!isEditable(round, o)) throw new HttpError(400, 'This order can no longer be signed.');
+  const n = db.prepare('SELECT COUNT(*) c FROM order_lines WHERE order_id = ?').get(o.id).c;
+  if (!n) throw new HttpError(400, 'Your order has no items');
+  const { name, title, signature, accept } = req.body || {};
+  if (!accept) throw new HttpError(400, 'Please accept the terms and conditions');
+  if (!name || String(name).trim().length < 2) throw new HttpError(400, 'Please type your full name');
+  if (!signature || !String(signature).startsWith('data:image/png;base64,') || signature.length > 400000) throw new HttpError(400, 'Please draw your signature');
+  const po = o.po_number || nextNumber('po');
+  db.prepare(`UPDATE orders SET status='signed', po_number=?, signed_name=?, signed_title=?, signature=?, signed_at=?, signed_ip=?,
+    terms_snapshot=?, updated_at=datetime('now') WHERE id = ?`)
+    .run(po, String(name).trim(), strOrNull(title), signature, nowIso(), req.ip, termsText(), o.id);
+  log(`PO ${po} signed by ${String(name).trim()}`, { user_id: req.user.id, order_id: o.id, round_id: round.id });
+  mail.notify('signed', orderDoc(o.id), baseUrl(req));
+  res.json({ ok: true, order_id: o.id, po_number: po });
+}));
+
+// documents (PO / confirmation / invoice) — owner or admin
+app.get('/api/orders/:id/doc', requireUser, wrap((req, res) => {
+  if (!canSeeOrder(req, req.params.id)) throw new HttpError(404, 'Order not found');
+  const d = orderDoc(req.params.id);
+  if (req.user.role !== 'admin') { delete d.order.signed_ip; }
+  res.json(d);
+}));
+
+app.get('/api/orders/:id/export.xlsx', requireUser, wrap(async (req, res) => {
+  if (!canSeeOrder(req, req.params.id)) throw new HttpError(404, 'Order not found');
+  const d = orderDoc(req.params.id);
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Order');
+  ws.addRow([d.company.name]).font = { bold: true, size: 14 };
+  ws.addRow([`${d.wholesaler.business_name || d.wholesaler.username} — ${d.round.name}`]);
+  ws.addRow([`PO: ${d.order.po_number || '(not signed)'}   Invoice: ${d.order.invoice_number || '-'}   Status: ${d.order.status}`]);
+  ws.addRow([]);
+  const hdr = ws.addRow(['Item Number', 'Item Name', 'Pack', 'Unit of Measure', 'Price (order)', 'Cases ordered', 'Units ordered', 'Confirmed cases', 'Confirmed units', 'Difference', 'Reason', 'Best-before', 'Expected arrival', 'Invoice price', 'Line total']);
+  hdr.font = { bold: true };
+  for (const l of d.lines) ws.addRow([l.sku, l.name, l.pack, l.uom, l.unit_price, l.qty, l.units, l.final_qty, l.final_units, l.difference, l.reason, l.bb_date, l.expected_arrival, l.final_price, l.final_total]);
+  ws.addRow([]);
+  ws.addRow(['', '', '', '', 'PO total', '', '', '', '', '', '', '', '', '', d.totals.po_total]);
+  ws.addRow(['', '', '', '', 'Invoice subtotal', '', '', '', '', '', '', '', '', '', d.totals.subtotal]);
+  ws.addRow(['', '', '', '', 'Shipping', '', '', '', '', '', '', '', '', '', d.totals.shipping]);
+  ws.addRow(['', '', '', '', d.company.tax_label, '', '', '', '', '', '', '', '', '', d.totals.tax]);
+  ws.addRow(['', '', '', '', 'Invoice total', '', '', '', '', '', '', '', '', '', d.totals.total]).font = { bold: true };
+  ws.columns.forEach((c, i) => { c.width = [12, 34, 6, 20, 12, 10, 10, 12, 12, 10, 30, 12, 14, 12, 12][i] || 12; });
+  await sendWorkbook(res, wb, `${safe(d.wholesaler.business_name || 'order')}-${safe(d.round.name)}.xlsx`);
+}));
+
+// ---------------- admin: settings ----------------
+app.get('/api/admin/settings', requireAdmin, (req, res) => res.json(getSettings()));
+app.put('/api/admin/settings', requireAdmin, wrap((req, res) => { setSettings(req.body || {}); res.json(getSettings()); }));
+app.get('/api/admin/activity', requireAdmin, (req, res) => {
+  res.json(db.prepare(`SELECT a.*, u.business_name FROM activity a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 200`).all());
+});
+
+// ---------------- admin: wholesalers ----------------
+app.get('/api/admin/wholesalers', requireAdmin, (req, res) => {
+  res.json(db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, account_code, active, created_at,
+    (SELECT MAX(expires) FROM sessions WHERE user_id = users.id) AS last_session
+    FROM users WHERE role = 'wholesaler' ORDER BY business_name COLLATE NOCASE`).all());
+});
+
+app.post('/api/admin/wholesalers', requireAdmin, wrap((req, res) => {
+  const b = req.body || {};
+  const username = String(b.username || '').trim();
+  if (!/^[A-Za-z0-9._-]{3,40}$/.test(username)) throw new HttpError(400, 'Username must be 3–40 letters, numbers, dots, dashes or underscores');
+  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw new HttpError(400, 'That username is already taken');
+  if (!b.business_name) throw new HttpError(400, 'Business name is required');
+  const password = b.password && String(b.password).length >= 8 ? String(b.password) : randomPassword();
+  const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, email, phone, address, account_code)
+    VALUES ('wholesaler', ?, ?, ?, ?, ?, ?, ?, ?)`).run(username, hashPassword(password), b.business_name, strOrNull(b.contact_name),
+    strOrNull(b.email), strOrNull(b.phone), strOrNull(b.address), strOrNull(b.account_code)).lastInsertRowid;
+  log(`Wholesaler account created: ${b.business_name} (${username})`, { user_id: id });
+  res.json({ id, username, password });
+}));
+
+app.put('/api/admin/wholesalers/:id', requireAdmin, wrap((req, res) => {
+  const b = req.body || {};
+  db.prepare(`UPDATE users SET business_name = ?, contact_name = ?, email = ?, phone = ?, address = ?, account_code = ?, active = ?
+    WHERE id = ? AND role = 'wholesaler'`).run(b.business_name, strOrNull(b.contact_name), strOrNull(b.email), strOrNull(b.phone),
+    strOrNull(b.address), strOrNull(b.account_code), b.active ? 1 : 0, req.params.id);
+  if (!b.active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+  res.json({ ok: true });
+}));
+
+app.post('/api/admin/wholesalers/:id/password', requireAdmin, wrap((req, res) => {
+  const pw = req.body && req.body.password && String(req.body.password).length >= 8 ? String(req.body.password) : randomPassword();
+  const r = db.prepare("UPDATE users SET pw_hash = ? WHERE id = ? AND role = 'wholesaler'").run(hashPassword(pw), req.params.id);
+  if (!r.changes) throw new HttpError(404, 'Wholesaler not found');
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+  res.json({ password: pw });
+}));
+
+// ---------------- admin: rounds ----------------
+app.get('/api/admin/rounds', requireAdmin, (req, res) => {
+  res.json(db.prepare(`SELECT r.*,
+      (SELECT COUNT(*) FROM round_items WHERE round_id = r.id AND active = 1) AS items,
+      (SELECT COUNT(*) FROM orders WHERE round_id = r.id AND status != 'draft') AS signed_orders,
+      (SELECT COUNT(*) FROM orders o WHERE round_id = r.id AND status = 'draft' AND EXISTS (SELECT 1 FROM order_lines WHERE order_id = o.id)) AS draft_orders
+    FROM rounds r ORDER BY r.id DESC`).all());
+});
+
+app.post('/api/admin/rounds', requireAdmin, wrap((req, res) => {
+  const b = req.body || {};
+  if (!b.name) throw new HttpError(400, 'Name is required');
+  const id = db.prepare('INSERT INTO rounds (name, due_date, expected_arrival, notes) VALUES (?, ?, ?, ?)')
+    .run(b.name, strOrNull(b.due_date), strOrNull(b.expected_arrival), strOrNull(b.notes)).lastInsertRowid;
+  if (b.copy_from) { // copy catalogue from an earlier round
+    db.prepare(`INSERT INTO round_items (round_id, sku, name, pack, uom, price, flag_note, sort, active)
+      SELECT ?, sku, name, pack, uom, price, flag_note, sort, active FROM round_items WHERE round_id = ? AND active = 1`).run(id, b.copy_from);
+  }
+  log(`Order round created: ${b.name}`, { round_id: id });
+  res.json({ id });
+}));
+
+app.put('/api/admin/rounds/:id', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const b = req.body || {};
+  const status = ['draft', 'open', 'closed', 'complete'].includes(b.status) ? b.status : r.status;
+  db.prepare('UPDATE rounds SET name = ?, status = ?, due_date = ?, expected_arrival = ?, notes = ?, supplier_po_ref = ? WHERE id = ?')
+    .run(b.name ?? r.name, status, strOrNull(b.due_date ?? r.due_date), strOrNull(b.expected_arrival ?? r.expected_arrival),
+      strOrNull(b.notes ?? r.notes), strOrNull(b.supplier_po_ref ?? r.supplier_po_ref), r.id);
+  if (status !== r.status) log(`Round "${r.name}" status: ${r.status} → ${status}`, { round_id: r.id });
+  res.json(getRound(r.id));
+}));
+
+app.delete('/api/admin/rounds/:id', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const n = db.prepare("SELECT COUNT(*) c FROM orders WHERE round_id = ? AND status != 'draft'").get(r.id).c;
+  if (n) throw new HttpError(400, 'This round has signed orders and cannot be deleted. Mark it complete instead.');
+  db.prepare('DELETE FROM rounds WHERE id = ?').run(r.id);
+  res.json({ ok: true });
+}));
+
+// import products from the master template (.xlsx)
+app.post('/api/admin/rounds/:id/import', requireAdmin, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
+  const r = getRound(req.params.id);
+  const parsed = await parseTemplate(req.body);
+  if (!parsed.rows.length) throw new HttpError(400, 'No products found. The sheet needs "Item Number", "Item Name" and a price column.');
+  const n = insertRoundItems(r.id, parsed.rows.map((p) => ({ ...p, note: p.note })), { replace: req.query.replace === '1' });
+  log(`Imported ${n} products into "${r.name}"`, { round_id: r.id });
+  res.json({ imported: n, notes: parsed.notes });
+}));
+
+// Bulk-set expected arrival for every item
+app.post('/api/admin/rounds/:id/arrival', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  db.prepare('UPDATE rounds SET expected_arrival = ? WHERE id = ?').run(strOrNull(req.body.date), r.id);
+  if (req.body.clear_overrides) db.prepare('UPDATE round_items SET expected_arrival = NULL WHERE round_id = ?').run(r.id);
+  res.json({ ok: true });
+}));
+
+// ---------------- admin: consolidation sheet ----------------
+function consolidation(roundId) {
+  const round = getRound(roundId);
+  const items = db.prepare('SELECT * FROM round_items WHERE round_id = ? AND active = 1 ORDER BY sort').all(roundId);
+  const orders = db.prepare(`SELECT o.id, o.status, o.user_id, u.business_name, u.username FROM orders o JOIN users u ON u.id = o.user_id
+    WHERE o.round_id = ? AND o.status != 'draft' ORDER BY u.business_name COLLATE NOCASE`).all(roundId);
+  const drafts = db.prepare(`SELECT o.id, u.business_name, (SELECT COALESCE(SUM(qty),0) FROM order_lines WHERE order_id = o.id) cases
+    FROM orders o JOIN users u ON u.id = o.user_id WHERE o.round_id = ? AND o.status = 'draft'`).all(roundId).filter((d) => d.cases > 0);
+  const lines = db.prepare(`SELECT l.order_id, l.sku, l.qty, l.final_qty FROM order_lines l JOIN orders o ON o.id = l.order_id
+    WHERE o.round_id = ? AND o.status != 'draft'`).all(roundId);
+  const bySku = {};
+  for (const l of lines) (bySku[l.sku] ||= []).push(l);
+  const rows = [];
+  for (const it of items) {
+    const ls = bySku[it.sku] || [];
+    const total = ls.reduce((a, l) => a + l.qty, 0);
+    if (!total && it.supplier_status === 'pending' && it.qty_received == null) { it._empty = true; }
+    const per = {};
+    for (const l of ls) per[l.order_id] = { qty: l.qty, final: l.final_qty };
+    const toOrder = it.qty_to_order ?? total;
+    const allocated = ls.reduce((a, l) => a + (l.final_qty ?? 0), 0);
+    const allocatedAll = ls.length > 0 && ls.every((l) => l.final_qty != null);
+    const diff = ['not_available', 'cancelled'].includes(it.supplier_status) ? (total ? -total : null)
+      : it.qty_received == null ? null : it.qty_received - total;
+    rows.push({ ...it, total_ordered: total, qty_to_order_eff: toOrder, per, allocated, allocated_all: allocatedAll,
+      difference: diff, suggested: suggest(it, total, diff), wholesalers: ls.length, empty: !!it._empty });
+  }
+  return { round, orders, drafts, rows };
+}
+
+function suggest(it, total, diff) {
+  if (!total && !it.qty_received) return '';
+  if (it.supplier_status === 'not_available') return 'Not available: cancel line for all wholesalers, offer a substitute, or back-order to next round';
+  if (it.supplier_status === 'cancelled') return 'Cancelled: set confirmed qty to 0 and tell wholesalers';
+  if (it.supplier_status === 'pending') return 'Place this on the supplier order';
+  if (it.qty_received == null) return 'Awaiting delivery';
+  if (diff === 0) return 'Received in full: allocate as ordered';
+  if (diff < 0) return `Short ${-diff}: buy locally to cover, claim credit from supplier, or share stock pro-rata`;
+  return `Over ${diff}: hold as stock, offer to wholesalers, or return to supplier`;
+}
+
+app.get('/api/admin/rounds/:id/consolidation', requireAdmin, wrap((req, res) => res.json(consolidation(req.params.id))));
+
+const ITEM_FIELDS = { price: 'num', expected_arrival: 'str', supplier_status: 'status', qty_to_order: 'int', ordered_date: 'str',
+  qty_received: 'int', source: 'str', received_date: 'str', bb_date: 'str', action: 'str', action_notes: 'str', resolved: 'bool', flag_note: 'str', active: 'bool' };
+
+app.put('/api/admin/rounds/:id/items/:sku', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const sets = [], vals = [];
+  for (const [k, v] of Object.entries(req.body || {})) {
+    const t = ITEM_FIELDS[k]; if (!t) continue;
+    let val;
+    if (t === 'num') val = round2(v);
+    else if (t === 'int') val = intOrNull(v);
+    else if (t === 'bool') val = v ? 1 : 0;
+    else if (t === 'status') { if (!['pending', 'ordered', 'not_available', 'cancelled'].includes(v)) continue; val = v; }
+    else val = strOrNull(v);
+    sets.push(`${k} = ?`); vals.push(val);
+  }
+  if (!sets.length) return res.json({ ok: true });
+  db.prepare(`UPDATE round_items SET ${sets.join(', ')} WHERE round_id = ? AND sku = ?`).run(...vals, r.id, req.params.sku);
+  res.json(db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, req.params.sku));
+}));
+
+// Mark every ordered-but-pending line as ordered with the supplier today
+app.post('/api/admin/rounds/:id/mark-ordered', requireAdmin, wrap((req, res) => {
+  const c = consolidation(req.params.id);
+  const up = db.prepare("UPDATE round_items SET supplier_status = 'ordered', ordered_date = ?, qty_to_order = COALESCE(qty_to_order, ?) WHERE round_id = ? AND sku = ?");
+  let n = 0;
+  db.transaction(() => { for (const row of c.rows) if (row.total_ordered > 0 && row.supplier_status === 'pending') { up.run(req.body.date || today(), row.total_ordered, c.round.id, row.sku); n++; } })();
+  res.json({ updated: n });
+}));
+
+// Allocation: share received stock across wholesalers
+function allocateSku(roundId, sku, { overwrite = false } = {}) {
+  const it = db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(roundId, sku);
+  const ls = db.prepare(`SELECT l.order_id, l.qty, l.final_qty, o.status FROM order_lines l JOIN orders o ON o.id = l.order_id
+    WHERE o.round_id = ? AND l.sku = ? AND o.status != 'draft' ORDER BY l.qty DESC, l.order_id`).all(roundId, sku);
+  const eligible = ls.filter((l) => l.status === 'signed' && (overwrite || l.final_qty == null));
+  if (!eligible.length) return 0;
+  let available;
+  if (['not_available', 'cancelled'].includes(it.supplier_status)) available = 0;
+  else if (it.qty_received == null) return 0; // nothing received yet
+  else available = it.qty_received - ls.filter((l) => !eligible.includes(l)).reduce((a, l) => a + (l.final_qty ?? 0), 0);
+  available = Math.max(0, available);
+  const total = eligible.reduce((a, l) => a + l.qty, 0);
+  const out = new Map();
+  if (available >= total) eligible.forEach((l) => out.set(l.order_id, l.qty));
+  else {
+    let used = 0;
+    const shares = eligible.map((l) => { const exact = (l.qty * available) / total; const base = Math.floor(exact); used += base; return { l, base, frac: exact - base }; });
+    shares.sort((a, b) => b.frac - a.frac || b.l.qty - a.l.qty);
+    for (let i = 0; i < shares.length && used < available; i++) { shares[i].base += 1; used += 1; }
+    shares.forEach((s) => out.set(s.l.order_id, Math.min(s.base, s.l.qty)));
+  }
+  const up = db.prepare('UPDATE order_lines SET final_qty = ? WHERE order_id = ? AND sku = ?');
+  for (const [oid, q] of out) up.run(q, oid, sku);
+  return out.size;
+}
+
+app.post('/api/admin/rounds/:id/allocate', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const skus = req.body.sku ? [req.body.sku] : db.prepare('SELECT sku FROM round_items WHERE round_id = ?').all(r.id).map((x) => x.sku);
+  let n = 0;
+  db.transaction(() => { for (const s of skus) n += allocateSku(r.id, s, { overwrite: !!req.body.overwrite }); })();
+  log(`Auto-allocation run (${n} lines)`, { round_id: r.id });
+  res.json({ lines: n });
+}));
+
+app.get('/api/admin/rounds/:id/items/:sku/allocation', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const item = db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, req.params.sku);
+  const lines = db.prepare(`SELECT l.*, o.status, u.business_name FROM order_lines l JOIN orders o ON o.id = l.order_id JOIN users u ON u.id = o.user_id
+    WHERE o.round_id = ? AND l.sku = ? AND o.status != 'draft' ORDER BY u.business_name COLLATE NOCASE`).all(r.id, req.params.sku);
+  res.json({ item, lines });
+}));
+
+app.put('/api/admin/orders/:id/lines/:sku', requireAdmin, wrap((req, res) => {
+  const b = req.body || {};
+  const sets = [], vals = [];
+  if ('final_qty' in b) { sets.push('final_qty = ?'); vals.push(intOrNull(b.final_qty)); }
+  if ('line_note' in b) { sets.push('line_note = ?'); vals.push(strOrNull(b.line_note)); }
+  if ('invoice_price' in b) { sets.push('invoice_price = ?'); vals.push(b.invoice_price === '' || b.invoice_price == null ? null : round2(b.invoice_price)); }
+  if ('qty' in b) { sets.push('qty = ?'); vals.push(Math.max(0, parseInt(b.qty, 10) || 0)); }
+  if (!sets.length) return res.json({ ok: true });
+  db.prepare(`UPDATE order_lines SET ${sets.join(', ')} WHERE order_id = ? AND sku = ?`).run(...vals, req.params.id, req.params.sku);
+  res.json({ ok: true });
+}));
+
+// ---------------- admin: orders, confirmations, invoices ----------------
+app.get('/api/admin/rounds/:id/orders', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const rows = db.prepare(`SELECT o.*, u.business_name, u.username, u.email,
+      (SELECT COALESCE(SUM(qty),0) FROM order_lines WHERE order_id = o.id) AS cases,
+      (SELECT COALESCE(SUM(qty*unit_price),0) FROM order_lines WHERE order_id = o.id) AS po_total,
+      (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id AND final_qty IS NULL) AS unallocated,
+      (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id) AS line_count
+    FROM orders o JOIN users u ON u.id = o.user_id WHERE o.round_id = ? ORDER BY u.business_name COLLATE NOCASE`).all(r.id);
+  for (const o of rows) { delete o.signature; const d = orderDoc(o.id); o.invoice_subtotal = d.totals.subtotal; o.invoice_total = d.totals.total; o.tax = d.totals.tax; }
+  // wholesalers with no order yet
+  const missing = db.prepare(`SELECT id, business_name, username, email FROM users WHERE role='wholesaler' AND active=1
+    AND id NOT IN (SELECT user_id FROM orders WHERE round_id = ? AND EXISTS (SELECT 1 FROM order_lines WHERE order_id = orders.id))
+    ORDER BY business_name COLLATE NOCASE`).all(r.id);
+  res.json({ round: r, orders: rows, missing });
+}));
+
+app.put('/api/admin/orders/:id', requireAdmin, wrap((req, res) => {
+  const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!o) throw new HttpError(404, 'Order not found');
+  const b = req.body || {};
+  const f = {
+    shipping_cost: 'shipping_cost' in b ? round2(b.shipping_cost) : o.shipping_cost,
+    delivery_date: 'delivery_date' in b ? strOrNull(b.delivery_date) : o.delivery_date,
+    confirmation_notes: 'confirmation_notes' in b ? strOrNull(b.confirmation_notes) : o.confirmation_notes,
+    invoice_due: 'invoice_due' in b ? strOrNull(b.invoice_due) : o.invoice_due,
+    paid: 'paid' in b ? (b.paid ? 1 : 0) : o.paid,
+  };
+  f.paid_date = f.paid ? (o.paid_date || today()) : null;
+  db.prepare('UPDATE orders SET shipping_cost=?, delivery_date=?, confirmation_notes=?, invoice_due=?, paid=?, paid_date=? WHERE id=?')
+    .run(f.shipping_cost, f.delivery_date, f.confirmation_notes, f.invoice_due, f.paid, f.paid_date, o.id);
+  res.json({ ok: true });
+}));
+
+// reopen: send back to the wholesaler (clears signature) or step back from confirmed
+app.post('/api/admin/orders/:id/status', requireAdmin, wrap((req, res) => {
+  const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!o) throw new HttpError(404, 'Order not found');
+  const to = req.body.status;
+  if (to === 'draft') db.prepare("UPDATE orders SET status='draft', signature=NULL, signed_at=NULL WHERE id = ?").run(o.id);
+  else if (to === 'signed') db.prepare("UPDATE orders SET status='signed', confirmed_at=NULL WHERE id = ?").run(o.id);
+  else if (to === 'confirmed' && o.status === 'invoiced') db.prepare("UPDATE orders SET status='confirmed' WHERE id = ?").run(o.id);
+  else throw new HttpError(400, 'Unsupported status change');
+  log(`Order status set back to ${to}`, { order_id: o.id, round_id: o.round_id, user_id: o.user_id });
+  res.json({ ok: true });
+}));
+
+app.post('/api/admin/orders/:id/confirm', requireAdmin, wrap((req, res) => {
+  const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!o) throw new HttpError(404, 'Order not found');
+  if (o.status !== 'signed') throw new HttpError(400, o.status === 'draft' ? 'The wholesaler has not signed this PO yet' : 'Already confirmed');
+  const pending = db.prepare('SELECT COUNT(*) c FROM order_lines WHERE order_id = ? AND final_qty IS NULL').get(o.id).c;
+  if (pending && !req.body.force) throw new HttpError(409, `${pending} line(s) have no confirmed quantity yet`);
+  const round = getRound(o.round_id);
+  db.transaction(() => {
+    if (pending) db.prepare("UPDATE order_lines SET final_qty = 0, line_note = COALESCE(line_note, 'Not supplied in this shipment') WHERE order_id = ? AND final_qty IS NULL").run(o.id);
+    db.prepare("UPDATE orders SET status='confirmed', confirmed_at=?, delivery_date=COALESCE(delivery_date, ?) WHERE id = ?").run(nowIso(), round.expected_arrival, o.id);
+  })();
+  log(`Final order confirmed${o.po_number ? ' for ' + o.po_number : ''}`, { order_id: o.id, round_id: o.round_id, user_id: o.user_id });
+  mail.notify('confirmed', orderDoc(o.id), baseUrl(req));
+  res.json({ ok: true });
+}));
+
+app.post('/api/admin/orders/:id/invoice', requireAdmin, wrap((req, res) => {
+  const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
+  if (!o) throw new HttpError(404, 'Order not found');
+  if (!['confirmed', 'invoiced'].includes(o.status)) throw new HttpError(400, 'Confirm the final order before invoicing');
+  const s = getSettings();
+  const inv = o.invoice_number || nextNumber('invoice');
+  const date = req.body.date || o.invoice_date || today();
+  const due = new Date(date + 'T00:00:00Z'); due.setUTCDate(due.getUTCDate() + (parseInt(s.payment_days, 10) || 14));
+  db.transaction(() => {
+    // lock in the current price for each line unless one was set by hand
+    db.prepare(`UPDATE order_lines SET invoice_price = COALESCE(invoice_price,
+      (SELECT price FROM round_items WHERE round_id = ? AND sku = order_lines.sku)) WHERE order_id = ?`).run(o.round_id, o.id);
+    db.prepare("UPDATE orders SET status='invoiced', invoice_number=?, invoice_date=?, invoice_due=COALESCE(invoice_due, ?) WHERE id = ?")
+      .run(inv, date, due.toISOString().slice(0, 10), o.id);
+  })();
+  log(`Invoice ${inv} issued`, { order_id: o.id, round_id: o.round_id, user_id: o.user_id });
+  mail.notify('invoiced', orderDoc(o.id), baseUrl(req));
+  res.json({ ok: true, invoice_number: inv });
+}));
+
+// ---------------- Excel exports ----------------
+app.get('/api/admin/rounds/:id/export/consolidation.xlsx', requireAdmin, wrap(async (req, res) => {
+  const c = consolidation(req.params.id);
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Consolidated order', { views: [{ state: 'frozen', xSplit: 3, ySplit: 3 }] });
+  ws.addRow([`${c.round.name} — consolidated order`]).font = { bold: true, size: 14 };
+  ws.addRow([`Due ${c.round.due_date || '-'} · Expected arrival ${c.round.expected_arrival || '-'} · ${c.orders.length} signed orders · exported ${today()}`]);
+  const who = c.orders.map((o) => o.business_name || o.username);
+  const head = ['Item Number', 'Item Name', 'Unit of Measure', 'Price', ...who, 'Total ordered', 'Qty to order', 'Supplier status', 'Ordered date',
+    'Qty received', 'Source', 'Received date', 'Difference', 'Suggested action', 'Action taken', 'Action notes', 'Resolved', 'Best-before', 'Expected arrival', 'Allocated'];
+  const hr = ws.addRow(head); hr.font = { bold: true }; hr.alignment = { wrapText: true, vertical: 'top' };
+  for (const r of c.rows) {
+    if (r.empty && req.query.all !== '1') continue;
+    const row = ws.addRow([r.sku, r.name, r.uom, r.price, ...c.orders.map((o) => (r.per[o.id] ? r.per[o.id].qty : null)), r.total_ordered, r.qty_to_order_eff,
+      STATUS_LABEL[r.supplier_status], r.ordered_date, r.qty_received, SOURCE_LABEL[r.source] || r.source, r.received_date, r.difference, r.suggested, r.action, r.action_notes,
+      r.resolved ? 'Yes' : '', r.bb_date, r.expected_arrival || c.round.expected_arrival, r.allocated]);
+    if (r.difference != null && r.difference !== 0) row.getCell(head.indexOf('Difference') + 1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: r.difference < 0 ? 'FFFDE2E1' : 'FFFFF4CC' } };
+  }
+  ws.getColumn(2).width = 34; ws.getColumn(3).width = 20; ws.getColumn(head.indexOf('Suggested action') + 1).width = 40; ws.getColumn(head.indexOf('Action notes') + 1).width = 30;
+  ws.autoFilter = { from: { row: 3, column: 1 }, to: { row: 3, column: head.length } };
+  await sendWorkbook(res, wb, `${safe(c.round.name)}-consolidated.xlsx`);
+}));
+
+app.get('/api/admin/rounds/:id/export/supplier.xlsx', requireAdmin, wrap(async (req, res) => {
+  const c = consolidation(req.params.id);
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Supplier order');
+  ws.addRow([`${getSettings().company_name} — supplier order — ${c.round.name}`]).font = { bold: true, size: 14 };
+  ws.addRow([`Ref ${c.round.supplier_po_ref || '-'} · ${today()}`]);
+  ws.addRow([]);
+  const h = ws.addRow(['Item Number', 'Item Name', 'Pack', 'Unit of Measure', 'Cases', 'Units', 'Cost', 'Line total']); h.font = { bold: true };
+  let tot = 0, cases = 0;
+  for (const r of c.rows) {
+    const q = r.qty_to_order_eff; if (!q || ['not_available', 'cancelled'].includes(r.supplier_status)) continue;
+    const lt = round2(q * r.price); tot += lt; cases += q;
+    ws.addRow([r.sku, r.name, r.pack, r.uom, q, q * (parseInt(r.pack, 10) || 1), r.price, lt]);
+  }
+  ws.addRow([]); ws.addRow(['', 'TOTAL', '', '', cases, '', '', round2(tot)]).font = { bold: true };
+  ws.getColumn(2).width = 36; ws.getColumn(4).width = 20;
+  await sendWorkbook(res, wb, `${safe(c.round.name)}-supplier-order.xlsx`);
+}));
+
+app.get('/api/admin/rounds/:id/export/invoices.xlsx', requireAdmin, wrap(async (req, res) => {
+  const r = getRound(req.params.id);
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Invoices');
+  const h = ws.addRow(['Wholesaler', 'PO', 'Status', 'Cases ordered', 'Cases confirmed', 'Goods', 'Shipping', 'Tax', 'Total', 'Invoice', 'Invoice date', 'Due', 'Paid']); h.font = { bold: true };
+  for (const o of db.prepare('SELECT id FROM orders WHERE round_id = ? AND status != \'draft\'').all(r.id)) {
+    const d = orderDoc(o.id);
+    ws.addRow([d.wholesaler.business_name, d.order.po_number, d.order.status, d.totals.cases, d.totals.final_cases, d.totals.subtotal, d.totals.shipping, d.totals.tax, d.totals.total,
+      d.order.invoice_number, d.order.invoice_date, d.order.invoice_due, d.order.paid ? 'Yes' : '']);
+  }
+  ws.getColumn(1).width = 28;
+  await sendWorkbook(res, wb, `${safe(r.name)}-invoices.xlsx`);
+}));
+
+const SOURCE_LABEL = { supplier: 'Supplier', purchased: 'Purchased by us', mixed: 'Supplier + purchased' };
+const STATUS_LABEL = { pending: 'Not yet ordered', ordered: 'Ordered', not_available: 'Not available', cancelled: 'Cancelled' };
+
+// ---------------- Excel template parsing ----------------
+async function parseTemplate(buf) {
+  if (!buf || !buf.length) throw new HttpError(400, 'No file received');
+  const wb = new ExcelJS.Workbook();
+  try { await wb.xlsx.load(buf); } catch { throw new HttpError(400, 'That file could not be read. Please upload an .xlsx file.'); }
+  const ws = wb.worksheets[0];
+  const txt = (v) => { if (v == null) return ''; if (typeof v === 'object') { if (v.richText) return v.richText.map((t) => t.text).join(''); if ('result' in v) return String(v.result ?? ''); if (v.text) return String(v.text); } return String(v); };
+  const num = (v) => { if (v && typeof v === 'object' && 'result' in v) v = v.result; const n = Number(String(v ?? '').replace(/[^0-9.\-]/g, '')); return Number.isFinite(n) ? n : 0; };
+  let headerRow = null, cols = {};
+  const notes = [];
+  ws.eachRow({ includeEmpty: false }, (row, rn) => {
+    if (headerRow) return;
+    const map = {};
+    row.eachCell((cell, cn) => {
+      const t = txt(cell.value).trim().toLowerCase();
+      if (t === 'item number' || t === 'item no' || t === 'sku') map.sku = cn;
+      else if (t === 'item name' || t === 'description') map.name = cn;
+      else if (t === 'attribute' || t === 'pack') map.pack = cn;
+      else if (t.startsWith('unit of measure')) map.uom = cn;
+      else if (t.includes('cost') || t.includes('price')) map.price = cn;
+      else if (t === 'order' || t === 'qty' || t === 'quantity') map.order = cn;
+    });
+    if (map.sku && map.name) { headerRow = rn; cols = map; }
+  });
+  if (!headerRow) return { rows: [], notes };
+  for (let r = 1; r < headerRow; r++) { const t = ws.getRow(r).values.map(txt).filter(Boolean).join(' ').trim(); if (t) notes.push(t); }
+  const rows = [];
+  const maxKnown = Math.max(...Object.values(cols));
+  for (let r = headerRow + 1; r <= ws.rowCount; r++) {
+    const row = ws.getRow(r);
+    const sku = txt(row.getCell(cols.sku).value).trim();
+    const name = txt(row.getCell(cols.name).value).trim();
+    if (!sku || !name) continue;
+    let note = '';
+    for (let c = maxKnown + 1; c <= Math.min(ws.columnCount, maxKnown + 6); c++) {
+      const t = txt(row.getCell(c).value).trim();
+      if (t.length > 12 && isNaN(Number(t))) { note = t; break; }
+    }
+    rows.push({ sku, name, pack: cols.pack ? txt(row.getCell(cols.pack).value).trim() : '', uom: cols.uom ? txt(row.getCell(cols.uom).value).trim() : '',
+      price: cols.price ? round2(num(row.getCell(cols.price).value)) : 0, note, order: cols.order ? Math.max(0, Math.round(num(row.getCell(cols.order).value))) : 0 });
+  }
+  return { rows, notes };
+}
+
+async function sendWorkbook(res, wb, filename) {
+  res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+  res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+  await wb.xlsx.write(res); res.end();
+}
+const safe = (s) => String(s || 'file').replace(/[^A-Za-z0-9 _.-]/g, '').trim().replace(/\s+/g, '-').slice(0, 60) || 'file';
+const baseUrl = (req) => process.env.PUBLIC_URL || `${req.protocol}://${req.get('host')}`;
+
+// ---------------- pages ----------------
+app.use(express.static(path.join(__dirname, 'public'), { index: false, extensions: ['html'] }));
+app.get('/', (req, res) => {
+  if (!req.user) return res.redirect('/login');
+  res.redirect(req.user.role === 'admin' ? '/admin' : '/portal');
+});
+app.get('/healthz', (req, res) => res.send('ok'));
+
+// errors
+app.use('/api', (req, res) => res.status(404).json({ error: 'Not found' }));
+app.use((err, req, res, next) => {
+  const status = err.status || 500;
+  if (status >= 500) console.error(err);
+  res.status(status).json({ error: status >= 500 ? 'Something went wrong on the server' : err.message });
+});
+
+const PORT = process.env.PORT || 3000;
+if (require.main === module) app.listen(PORT, () => console.log(`Wholesale portal running on http://localhost:${PORT}`));
+module.exports = app;

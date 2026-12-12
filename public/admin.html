@@ -1,0 +1,29 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Back office — Wholesale Pre-Orders</title>
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<header class="topbar">
+  <span class="brand" id="brand">Back office</span>
+  <select id="round-pick" style="max-width:280px;padding:.3rem .4rem" aria-label="Order round"></select>
+  <span class="spacer"></span>
+  <a class="small" href="/portal">Wholesaler view</a>
+  <button class="link small" onclick="passwordDialog()">My password</button>
+  <button class="link small" onclick="logout()">Sign out</button>
+</header>
+<nav class="tabs" id="tabs">
+  <button data-tab="rounds">Order rounds</button>
+  <button data-tab="consolidation">Consolidated order &amp; receiving</button>
+  <button data-tab="orders">Wholesaler orders &amp; invoices</button>
+  <button data-tab="wholesalers">Wholesaler logins</button>
+  <button data-tab="settings">Settings &amp; terms</button>
+  <button data-tab="activity">Activity</button>
+</nav>
+<main id="view"><p class="muted">Loading…</p></main>
+<script src="/common.js"></script>
+<script src="/admin.js"></script>
+</body>
+</html>
