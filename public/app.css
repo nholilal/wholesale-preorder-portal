@@ -178,3 +178,6 @@ td.sug { background: #fbf6ec; }
 
 body.staff .owner-only { display: none !important; }
 .tab-count { background: var(--accent); color: #fff; border-radius: 999px; font-size: .7rem; padding: 0 .4rem; margin-left: .2rem; }
+
+.edi-links a { margin: 0 .15rem; }
+.notice.good { background: var(--good-bg); color: var(--good); }

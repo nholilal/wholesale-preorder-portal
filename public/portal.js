@@ -39,7 +39,7 @@ async function showOnboarding(forceEdit = false) {
         ${p.verification_status !== 'approved' ? '<div class="row"><a class="btn" href="#edit">Change my details</a></div>' : ''}</div>`;
     return;
   }
-  const detailsOnlyAff = !needDetails ? false : p.verification_status === 'approved';
+  const detailsOnlyAff = needDetails && p.verification_status === 'approved' && !!p.website && !!p.business_description;
   const termsOnly = !needDetails;
   view.innerHTML = `
     <h1>${termsOnly ? 'Our portal terms have changed' : 'Set up your wholesale account'}</h1>
@@ -134,6 +134,10 @@ async function showHome() {
     if (r.order_id && st && st !== 'draft') docs.push(`<a class="btn small" href="/doc?order=${r.order_id}&type=po">Purchase order</a>`);
     if (['confirmed', 'invoiced'].includes(st)) docs.push(`<a class="btn small" href="/doc?order=${r.order_id}&type=confirmation">Final order &amp; best-before dates</a>`);
     if (st === 'invoiced') docs.push(`<a class="btn small" href="/doc?order=${r.order_id}&type=invoice">Invoice ${esc(r.invoice_number)}</a>`);
+    if (r.order_id && st && st !== 'draft') {
+      const e = [['855', 'Acknowledgment', true], ['856', 'Ship notice', ['confirmed', 'invoiced'].includes(st)], ['810', 'Invoice', st === 'invoiced']].filter((x) => x[2]);
+      docs.push(`<span class="small muted edi-links">EDI: ${e.map(([t, l]) => `<a href="/api/orders/${r.order_id}/edi/${t}" title="X12 ${t} ${l}">${t} ${l}</a>`).join(' · ')}</span>`);
+    }
     const canEdit = r.status === 'open' && !['confirmed', 'invoiced'].includes(st);
     let next = '';
     if (canEdit && (!st || st === 'draft')) next = r.cases ? `<div class="notice small">Your order isn't signed yet. Review and sign your PO so it's included.</div>` : '';
@@ -213,7 +217,8 @@ async function showOrder(roundId) {
       <label class="row small"><input type="checkbox" id="only-mine"> Only items on my order</label>
       ${hasHist ? `<label class="row small"><input type="checkbox" id="only-usual"> Only items I usually order</label>` : ''}
       <label class="row small"><input type="checkbox" id="hide-flag"> Hide possibly discontinued</label>
-      ${editable ? `<button class="small" id="import">Upload filled Excel form</button>` : ''}
+      ${editable ? `<button class="small" id="import">Upload filled Excel form</button> <button class="small" id="import-edi">Upload EDI 850</button>` : ''}
+      <button class="small link-btn" id="edi-help" type="button" style="text-decoration:underline">EDI help</button>
       ${previous.name && editable && !hasHist ? `<button class="small" id="copy-prev">Copy last order (${esc(previous.name)})</button>` : ''}
     </div>
     <div class="table-wrap">
@@ -269,6 +274,8 @@ async function showOrder(roundId) {
   if (!editable) { $('#only-mine').checked = true; filter(); }
   $('#go-sign')?.addEventListener('click', async () => { await flush(); location.hash = 'sign/' + roundId; });
   $('#import')?.addEventListener('click', importExcel);
+  $('#import-edi')?.addEventListener('click', importEdi);
+  $('#edi-help')?.addEventListener('click', ediHelp);
   $('#copy-prev')?.addEventListener('click', () => {
     if (!confirm('Fill in the quantities from your last order? This replaces what you have entered now.')) return;
     for (const tr of tbody.rows) { const inp = tr.querySelector('input.qty'); const v = previous.qty[tr.dataset.sku] || 0; if (Number(inp.value || 0) !== v) { inp.value = v || ''; onQty(inp); } }
@@ -345,6 +352,51 @@ async function importExcel() {
     for (const tr of $$('#tbl tbody tr')) { const v = r.lines[tr.dataset.sku]; if (v) { const inp = tr.querySelector('input.qty'); inp.value = v; onQty(inp); n++; } }
     toast(`Filled in ${n} items from your spreadsheet`);
   } catch (e) { fail(e); }
+}
+
+async function importEdi() {
+  const f = await pickFile('.edi,.x12,.txt,.850,text/plain'); if (!f) return;
+  try {
+    const r = await api(`/api/my/rounds/${ORD.roundId}/edi850`, { method: 'POST', body: f });
+    let n = 0;
+    for (const tr of $$('#tbl tbody tr')) {
+      const inp = tr.querySelector('input.qty'); if (!inp) continue;
+      const v = r.lines[tr.dataset.sku] || 0; const cur = parseInt(inp.value, 10) || 0;
+      if (v !== cur) { inp.value = v || ''; onQty(inp); }
+      if (v) n++;
+    }
+    const ref = $('#cref'); if (ref) ref.value = r.po_number;
+    $('#only-mine') && ($('#only-mine').checked = true, $('#only-mine').dispatchEvent(new Event('change')));
+    dialog(`<div class="dlg-head"><h2>EDI purchase order ${esc(r.po_number)} loaded</h2></div><div class="dlg-body stack">
+      ${r.test ? '<div class="notice">This file is marked as a TEST interchange.</div>' : ''}
+      <div><b>${n}</b> item${n === 1 ? '' : 's'} filled in on your order form${r.requested_delivery ? `, requested delivery ${fmtDate(r.requested_delivery)}` : ''}. Items not in the file were cleared.</div>
+      ${r.unmatched.length ? `<div class="notice bad"><b>${r.unmatched.length} line${r.unmatched.length > 1 ? 's' : ''} didn't match our item numbers</b> and were left out:<ul class="flag-list small">${r.unmatched.map((u) => `<li>Line ${esc(u.line)}: ${esc(u.ids || 'no item number')}${u.description ? ' — ' + esc(u.description) : ''} (${esc(u.qty)} ${esc(u.uom)})</li>`).join('')}</ul><div class="small">Send our item number in PO1 with qualifier VN, or add these items by hand.</div></div>` : ''}
+      ${r.warnings.length ? `<div class="notice small"><ul class="flag-list">${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}
+      <div class="small muted">Check the quantities, then review and sign your PO as usual. Once signed you can download our EDI 855 acknowledgment.</div>
+    </div><div class="dlg-foot"><button class="primary" data-close>OK</button></div>`);
+  } catch (e) { fail(e); }
+}
+async function ediHelp() {
+  let i; try { i = await api('/api/my/edi'); } catch (e) { return fail(e); }
+  dialog(`<div class="dlg-head"><h2>Ordering by EDI</h2></div><div class="dlg-body stack small">
+    <p style="margin:0">You can send your order as an ANSI X12 <b>850</b> purchase order (version 004010) and upload it here. We send back standard EDI files you can load into your system.</p>
+    <table><tbody>
+      <tr><td class="muted">Our EDI ID (receiver)</td><td><code>${esc(i.our_qualifier)} / ${esc(i.our_id)}</code></td></tr>
+      <tr><td class="muted">Your EDI ID (sender)</td><td><code>${esc(i.your_qualifier)} / ${esc(i.your_id)}</code>${i.registered ? '' : ' <span class="muted">(tell us if you use a different one)</span>'}</td></tr>
+    </tbody></table>
+    <div><b>What we read in your 850</b><ul class="flag-list">
+      <li><b>BEG03</b>: your PO number (shown on our documents)</li>
+      <li><b>PO1</b>: quantity and unit. Use <b>CA</b> for cases; eaches (EA) are converted to cases and rounded up</li>
+      <li>Our item number in PO1 with qualifier <b>VN</b> (vendor item number). We also accept VP, SK, BP or IN with our item number</li>
+      <li>Prices in the 850 are ignored. Our prices for the order round apply</li>
+      <li>One purchase order per file</li></ul></div>
+    <div><b>What we send back</b><ul class="flag-list">
+      <li><b>855</b> acknowledgment: once your PO is signed. After we confirm the final order it shows accepted, changed or rejected quantities and arrival dates</li>
+      <li><b>856</b> ship notice: once the final order is confirmed, with shipped cases and best-before dates (DTM 036)</li>
+      <li><b>810</b> invoice: once invoiced, including shipping (SAC D240) and tax</li></ul>
+      Download them from your home page next to each order.</div>
+    <div class="notice">An EDI order still needs your signature on the PO here, as with any order.</div>
+  </div><div class="dlg-foot"><a class="btn" href="/api/my/rounds/${ORD.roundId}/edi/sample-850">Download a sample 850</a><button class="primary" data-close>Close</button></div>`);
 }
 
 // ---------------- review & sign ----------------

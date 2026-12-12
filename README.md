@@ -110,3 +110,19 @@ fills in the suggested order for them to adjust.
 - **Location check.** After the password, the customer's phone or browser shares its location, which must be within
   the allowed distance (default 50 miles) of one of their ZIP codes. Every check is logged in the customer file.
   ZIP lookup is offline (zipcodes package).
+
+## EDI (ANSI X12 004010)
+
+Orders can come in as EDI without an EDI provider: files are exchanged through the portal.
+
+- **850 purchase order in.** A customer uploads their 850 on the order form (**Upload EDI 850**); it fills in their
+  quantities and PO number for them to check and sign. Your team can also load a customer's 850 from
+  **Wholesaler orders → Upload EDI 850**, matched to the customer by the sender EDI ID (ISA06) or chosen by hand.
+  Lines match on our item number (PO1 qualifier VN; VP, SK, BP, IN also accepted). Quantities in eaches are converted
+  to cases and rounded up. Prices in the 850 are ignored. One PO per file.
+- **855 acknowledgment** once the PO is signed; after the final order is confirmed it shows ACK IA/IQ/IR per line.
+- **856 ship notice** once confirmed: shipped cases per line (SN1) with best-before dates (DTM 036).
+- **810 invoice** once invoiced, with shipping (SAC D240) and tax (TXI).
+
+Set your EDI ID, qualifier and test/production mode in **Settings → EDI**, and each customer's EDI ID in their
+details. Customers find the layout and a sample 850 under **EDI help** on the order form.

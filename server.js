@@ -4,6 +4,7 @@ const crypto = require('crypto');
 const express = require('express');
 const ExcelJS = require('exceljs');
 const zipcodes = require('zipcodes');
+const edi = require('./edi');
 const { portalTermsText, portalTermsVersion, db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems } = require('./db');
 const mail = require('./mail');
 
@@ -271,7 +272,7 @@ function docsFor(userId) {
 function profileOf(userId) {
   const u = db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, account_code, website, business_description, license_number,
     resale_cert_number, resale_cert_state, resale_cert_expiry, verification_status, verification_note, submitted_at, reviewed_at,
-    zip_codes, location_radius, location_check, affiliates, affiliates_none, affiliates_declared_at, terms_version, terms_accepted_at, terms_name, terms_ip, created_by, active
+    zip_codes, location_radius, location_check, edi_id, edi_qualifier, affiliates, affiliates_none, affiliates_declared_at, terms_version, terms_accepted_at, terms_name, terms_ip, created_by, active
     FROM users WHERE id = ? AND role = 'wholesaler'`).get(userId);
   if (!u) throw new HttpError(404, 'Wholesaler not found');
   u.affiliates = (() => { try { return JSON.parse(u.affiliates || '[]'); } catch { return []; } })();
@@ -340,7 +341,8 @@ app.post('/api/my/onboarding', requireUser, wrap((req, res) => {
   if (u.role !== 'wholesaler') throw new HttpError(400, 'Only customers complete this');
   const b = req.body || {};
   const termsOnly = !!b.terms_only && u.affiliates_declared_at;
-  if (!termsOnly && u.verification_status !== 'approved') {
+  const incomplete = !u.affiliates_declared_at || !u.website || !u.business_description;
+  if (!termsOnly && (u.verification_status !== 'approved' || incomplete)) {
     const website = normalizeWebsite(b.website);
     if (!website) throw new HttpError(400, 'Please enter your website, e.g. www.yourbusiness.com');
     const desc = String(b.business_description || '').trim();
@@ -352,10 +354,6 @@ app.post('/api/my/onboarding', requireUser, wrap((req, res) => {
       phone = COALESCE(?, phone), address = COALESCE(?, address), affiliates = ?, affiliates_none = ?, affiliates_declared_at = datetime('now') WHERE id = ?`)
       .run(website, desc.slice(0, 1000), strOrNull(b.contact_name), strOrNull(b.email), strOrNull(b.phone), strOrNull(b.address),
         JSON.stringify(aff), aff.length ? 0 : 1, u.id);
-  } else if (!termsOnly && u.verification_status === 'approved' && !u.affiliates_declared_at) {
-    const aff = cleanAffiliates(b.affiliates);
-    if (!aff.length && !b.affiliates_none) throw new HttpError(400, 'Please list your other businesses, or tick that you have none.');
-    db.prepare("UPDATE users SET affiliates = ?, affiliates_none = ?, affiliates_declared_at = datetime('now') WHERE id = ?").run(JSON.stringify(aff), aff.length ? 0 : 1, u.id);
   }
   const t = b.terms || {};
   if (!t.accept) throw new HttpError(400, 'Please tick that you accept the portal terms.');
@@ -527,6 +525,106 @@ app.delete('/api/admin/history/:id', requireAdmin, wrap((req, res) => {
   if (!r.changes && !isOwner(req)) throw new HttpError(403, 'Only the owner can remove approved history');
   if (!r.changes) throw new HttpError(404, 'Not found');
   res.json({ ok: true });
+}));
+
+// ---------------- EDI (X12 004010: 850 in; 855, 856, 810 out) ----------------
+function ourEdiId(s = getSettings()) {
+  return (s.edi_id || (s.company_name || 'SUPPLIER').toUpperCase().replace(/[^A-Z0-9]/g, '')).slice(0, 15) || 'SUPPLIER';
+}
+function theirEdiId(w) { return (w.edi_id || w.account_code || w.username || 'CUSTOMER').toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 15) || 'CUSTOMER'; }
+function ediIds(w) {
+  const control = db.transaction(() => { const n = parseInt(getSettings().next_edi_control, 10) || 1; setSettings({ next_edi_control: String(n >= 999999999 ? 1 : n + 1) }); return n; })();
+  const s = getSettings();
+  return { sender_qual: s.edi_qualifier || 'ZZ', sender_id: ourEdiId(s), receiver_qual: w.edi_qualifier || 'ZZ', receiver_id: theirEdiId(w), control, test: s.edi_test === '1' };
+}
+const sameId = (a, b) => String(a || '').trim().toUpperCase() === String(b || '').trim().toUpperCase();
+function read850(buf) {
+  if (!buf || !buf.length) throw new HttpError(400, 'No file received');
+  if (buf.length > 5 * 1024 * 1024) throw new HttpError(400, 'That EDI file is too large');
+  try { return edi.parse850(buf.toString('latin1')); } catch (e) { throw new HttpError(400, e.message); }
+}
+function ediAvailable(o) {
+  return { '855': o.status !== 'draft', '856': ['confirmed', 'invoiced'].includes(o.status), '810': o.status === 'invoiced' };
+}
+
+// customer: upload their 850; it fills the order form for them to check and sign
+app.post('/api/my/rounds/:id/edi850', requireUser, express.raw({ type: '*/*', limit: '6mb' }), wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const existing = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, req.user.id);
+  if (!isEditable(round, existing)) throw new HttpError(400, 'This order can no longer be changed.');
+  const f = read850(req.body);
+  if (req.user.edi_id && !sameId(f.sender_id, req.user.edi_id)) throw new HttpError(400, `This file was sent from EDI ID ${f.sender_id}, but your account's EDI ID is ${req.user.edi_id}. Please contact us.`);
+  if (f.orders.length > 1) throw new HttpError(400, `This file holds ${f.orders.length} purchase orders. Please upload one PO per file for this order round.`);
+  const po = f.orders[0];
+  const items = db.prepare('SELECT sku, name, pack, price FROM round_items WHERE round_id = ? AND active = 1').all(round.id);
+  const m = edi.matchLines(po, items);
+  const o = existing || getOrCreateOrder(round.id, req.user.id);
+  db.prepare('UPDATE orders SET customer_ref = ?, edi_ref = ? WHERE id = ?').run(po.po_number, `850 ${po.po_number} (ISA ${f.interchange_control})`, o.id);
+  log(`EDI 850 PO ${po.po_number} uploaded by ${req.user.business_name}: ${Object.keys(m.lines).length} items matched, ${m.unmatched.length} not found`, { user_id: req.user.id, order_id: o.id, round_id: round.id });
+  res.json({ po_number: po.po_number, requested_delivery: po.requested_delivery, test: f.test, ...m });
+}));
+
+app.get('/api/my/edi', requireUser, (req, res) => {
+  const s = getSettings();
+  res.json({ our_id: ourEdiId(s), our_qualifier: s.edi_qualifier || 'ZZ', your_id: theirEdiId(req.user), your_qualifier: req.user.edi_qualifier || 'ZZ', registered: !!req.user.edi_id });
+});
+
+app.get('/api/my/rounds/:id/edi/sample-850', requireUser, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const items = db.prepare('SELECT sku, name, price FROM round_items WHERE round_id = ? AND active = 1 ORDER BY sort LIMIT 3').all(round.id);
+  const s = getSettings();
+  // a sample is sent from the customer to us, so the IDs are swapped
+  const ids = { sender_qual: req.user.edi_qualifier || 'ZZ', sender_id: theirEdiId(req.user), receiver_qual: s.edi_qualifier || 'ZZ', receiver_id: ourEdiId(s), control: 1, test: true };
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', 'attachment; filename="sample-850.edi"');
+  res.send(edi.sample850(items, ids, req.user));
+}));
+
+// download 855 / 856 / 810 for an order
+app.get('/api/orders/:id/edi/:type', requireUser, wrap((req, res) => {
+  if (!canSeeOrder(req, req.params.id)) throw new HttpError(404, 'Order not found');
+  const type = req.params.type;
+  const doc = orderDoc(req.params.id);
+  if (!['855', '856', '810'].includes(type)) throw new HttpError(404, 'Unknown EDI document');
+  const avail = ediAvailable(doc.order);
+  if (!avail[type]) throw new HttpError(400, { '855': 'The acknowledgment is ready once the PO is signed.', '856': 'The ship notice is ready once the final order is confirmed.', '810': 'The EDI invoice is ready once the invoice is issued.' }[type]);
+  const w = db.prepare('SELECT * FROM users WHERE id = ?').get(doc.order.user_id);
+  const ids = ediIds(w);
+  const text = { '855': edi.build855, '856': edi.build856, '810': edi.build810 }[type](doc, ids);
+  log(`EDI ${type} created for ${w.business_name} (control ${ids.control})`, { user_id: w.id, order_id: doc.order.id });
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="${type}-${String(doc.order.customer_ref || doc.order.po_number || doc.order.id).replace(/[^\w.-]/g, '')}.edi"`);
+  res.send(text);
+}));
+
+// team: upload a customer's 850. Matched to the customer by EDI ID, or the customer picked in the form.
+app.post('/api/admin/edi/850', requireAdmin, express.raw({ type: '*/*', limit: '6mb' }), wrap((req, res) => {
+  const round = getRound(req.query.round);
+  if (!['draft', 'open'].includes(round.status)) throw new HttpError(400, 'Pick an order round that is still open.');
+  const f = read850(req.body);
+  let w = null;
+  if (req.query.customer) w = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'wholesaler'").get(req.query.customer);
+  else w = db.prepare("SELECT * FROM users WHERE role = 'wholesaler' AND edi_id IS NOT NULL AND UPPER(TRIM(edi_id)) = UPPER(?)").get(f.sender_id);
+  if (!w) throw new HttpError(400, `No customer has EDI ID ${f.sender_id}. Choose the customer, or add this EDI ID to their details.`);
+  if (w.edi_id && !sameId(w.edi_id, f.sender_id)) throw new HttpError(400, `This file was sent from EDI ID ${f.sender_id}, but ${w.business_name}'s EDI ID is ${w.edi_id}.`);
+  if (f.orders.length > 1) throw new HttpError(400, `This file holds ${f.orders.length} purchase orders. Upload one PO per file.`);
+  const po = f.orders[0];
+  const existing = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, w.id);
+  if (existing && ['confirmed', 'invoiced'].includes(existing.status)) throw new HttpError(400, `${w.business_name}'s order for this round is already confirmed.`);
+  const items = db.prepare('SELECT sku, name, pack, price FROM round_items WHERE round_id = ? AND active = 1').all(round.id);
+  const m = edi.matchLines(po, items);
+  if (!Object.keys(m.lines).length) throw new HttpError(400, 'None of the items in this 850 match the product list for this round.');
+  const o = existing || getOrCreateOrder(round.id, w.id);
+  const priceOf = db.prepare('SELECT price FROM round_items WHERE round_id = ? AND sku = ?');
+  db.transaction(() => {
+    db.prepare('DELETE FROM order_lines WHERE order_id = ?').run(o.id);
+    const ins = db.prepare('INSERT INTO order_lines (order_id, sku, qty, unit_price) VALUES (?, ?, ?, ?)');
+    for (const [sku, q] of Object.entries(m.lines)) if (q > 0) ins.run(o.id, sku, q, priceOf.get(round.id, sku).price);
+    db.prepare(`UPDATE orders SET customer_ref = ?, edi_ref = ?, status = 'draft', signed_at = NULL, signature = NULL, updated_at = datetime('now') WHERE id = ?`)
+      .run(po.po_number, `850 ${po.po_number} (ISA ${f.interchange_control})`, o.id);
+  })();
+  log(`EDI 850 PO ${po.po_number} loaded for ${w.business_name} by ${req.user.contact_name || req.user.username}: ${Object.keys(m.lines).length} items, ${m.unmatched.length} not found. Waiting for the customer to sign.`, { user_id: w.id, order_id: o.id, round_id: round.id });
+  res.json({ customer: w.business_name, po_number: po.po_number, order_id: o.id, ...m, was_signed: existing && existing.status === 'signed' });
 }));
 
 // ---------------- wholesaler API ----------------
@@ -712,12 +810,18 @@ app.put('/api/admin/wholesalers/:id', requireAdmin, wrap((req, res) => {
   const cur = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'wholesaler'").get(req.params.id);
   if (!cur) throw new HttpError(404, 'Wholesaler not found');
   const owner = isOwner(req);
-  const active = owner ? (b.active ? 1 : 0) : cur.active;
+  const active = owner && 'active' in b ? (b.active ? 1 : 0) : cur.active;
   const locCheck = owner && 'location_check' in b ? (b.location_check ? 1 : 0) : cur.location_check;
   const zips = 'zip_codes' in b ? checkZips(b.zip_codes, locCheck) : cur.zip_codes;
   const website = 'website' in b ? (b.website ? normalizeWebsite(b.website) : null) : cur.website;
   if (b.website && !website) throw new HttpError(400, 'That website address doesn’t look right');
   const v = (k) => (k in b ? strOrNull(b[k]) : cur[k]);
+  if ('edi_id' in b) {
+    const e = strOrNull(b.edi_id);
+    if (e && !/^[A-Za-z0-9 ._-]{2,15}$/.test(e)) throw new HttpError(400, 'EDI ID must be up to 15 letters or numbers');
+    if (e && db.prepare('SELECT 1 FROM users WHERE UPPER(edi_id) = UPPER(?) AND id != ?').get(e, cur.id)) throw new HttpError(400, 'Another customer already has that EDI ID');
+    db.prepare('UPDATE users SET edi_id = ?, edi_qualifier = ? WHERE id = ?').run(e, (strOrNull(b.edi_qualifier) || 'ZZ').slice(0, 2).toUpperCase(), cur.id);
+  }
   db.prepare(`UPDATE users SET business_name = ?, contact_name = ?, email = ?, phone = ?, address = ?, account_code = ?, active = ?,
       zip_codes = ?, location_radius = ?, location_check = ?, website = ?, business_description = ?, license_number = ?,
       resale_cert_number = ?, resale_cert_state = ?, resale_cert_expiry = ? WHERE id = ?`)

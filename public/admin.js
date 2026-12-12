@@ -295,7 +295,7 @@ async function showOrders() {
   const sum = (k) => signed.reduce((a, o) => a + (Number(o[k]) || 0), 0);
   view.innerHTML = `
     <div class="row" style="margin-bottom:.5rem"><h1 style="margin:0">${esc(round.name)} — wholesaler orders</h1>${badge(round.status)}<span class="spacer"></span>
-      <button id="x-inv">Excel: invoice register</button></div>
+      <button id="edi850">Upload EDI 850</button> <button id="x-inv" class="owner-only">Excel: invoice register</button></div>
     <p class="muted" style="margin:.2rem 0 1rem">Each wholesaler's order from signed PO to final confirmation and invoice. Add shipping in the Shipping column — it's added to the invoice.</p>
     <div class="kpis" style="margin-bottom:1rem">
       <div class="kpi"><div class="label">Signed POs</div><div class="value">${signed.length}</div></div>
@@ -326,6 +326,7 @@ async function showOrders() {
     </tbody></table></div>
     ${missing.length ? `<div class="card" style="margin-top:1rem"><h3>No order yet from ${missing.length} wholesaler${missing.length > 1 ? 's' : ''}</h3><p class="small">${missing.map((m) => esc(m.business_name) + (m.email ? ` &lt;${esc(m.email)}&gt;` : '')).join(' · ')}</p></div>` : ''}`;
   $('#x-inv').onclick = () => download(`/api/admin/rounds/${ROUND_ID}/export/invoices.xlsx`).catch(fail);
+  $('#edi850').onclick = () => edi850Dialog(round);
   const tb = $('#ot tbody');
   tb.addEventListener('change', async (e) => {
     const el = e.target.closest('[data-f]'); if (!el) return;
@@ -357,6 +358,11 @@ function orderActions(o) {
   if (['confirmed', 'invoiced'].includes(o.status)) b.push(`<a class="btn small" href="/doc?order=${o.id}&type=confirmation">Final</a>`);
   if (o.status === 'confirmed' && OWNER) b.push(`<button class="small accent" data-a="invoice">Invoice</button>`);
   if (o.line_count) b.push(`<button class="small" data-a="xlsx" title="Download Excel">⬇</button>`);
+  if (o.status !== 'draft') {
+    const e = [['855', true], ['856', ['confirmed', 'invoiced'].includes(o.status)], ['810', o.status === 'invoiced']].filter((x) => x[1]).map(([t]) => t);
+    b.push(`<span class="small edi-links" title="X12 EDI files">EDI ${e.map((t) => `<a href="/api/orders/${o.id}/edi/${t}">${t}</a>`).join(' ')}</span>`);
+  }
+  if (o.edi_ref) b.push(`<span class="badge open" title="${esc(o.edi_ref)}">EDI</span>`);
   return b.join(' ');
 }
 
@@ -572,6 +578,9 @@ function wholesalerDialog(w) {
           ${f('license_number', 'Business license number')}${f('resale_cert_number', 'Resale certificate / seller\'s permit number')}
           ${f('resale_cert_state', 'Issuing state', '', 'text', 'e.g. TX')}${f('resale_cert_expiry', 'Certificate expiry', '', 'date')}
         </div></div>
+      <div class="card stack" style="background:var(--paper)"><h3 style="margin:0">EDI (optional)</h3>
+        <p class="small muted" style="margin:0">If they order by EDI, enter the interchange ID they send from (ISA06). Their 850 files are then matched to them automatically and checked against it.</p>
+        <div class="form-grid">${f('edi_id', 'Their EDI ID', '', 'text', 'e.g. 1234567890 or HOUSTONMART')}${f('edi_qualifier', 'ID qualifier', '', 'text', 'ZZ')}</div></div>
       ${!isNew && OWNER ? `<label class="row"><input type="checkbox" name="active" ${w.active ? 'checked' : ''}> Login active (untick to block sign-in)</label>` : ''}
     </div><div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>${isNew ? 'Create login' : 'Save'}</button></div>`, { wide: true });
   $('[data-ok]', d).onclick = async () => {
@@ -579,8 +588,11 @@ function wholesalerDialog(w) {
     const body = Object.fromEntries(['business_name', 'contact_name', 'email', 'phone', 'account_code', 'address', 'website', 'business_description', 'zip_codes', 'location_radius', 'license_number', 'resale_cert_number', 'resale_cert_state', 'resale_cert_expiry'].map((n) => [n, v(n)]));
     if (OWNER) body.location_check = $('[name=location_check]', d).checked;
     try {
-      if (isNew) { const r = await api('/api/admin/wholesalers', { method: 'POST', body: { ...body, username: v('username'), password: v('password') } }); d.close(); credentialsDialog(body, r.username, r.password); }
-      else { if (OWNER) body.active = $('[name=active]', d).checked; await api('/api/admin/wholesalers/' + w.id, { method: 'PUT', body }); d.close(); toast('Saved'); }
+      if (isNew) {
+        const r = await api('/api/admin/wholesalers', { method: 'POST', body: { ...body, username: v('username'), password: v('password') } });
+        if (v('edi_id')) await api('/api/admin/wholesalers/' + r.id, { method: 'PUT', body: { edi_id: v('edi_id'), edi_qualifier: v('edi_qualifier') } }).catch(fail);
+        d.close(); credentialsDialog(body, r.username, r.password);
+      } else { if (OWNER) body.active = $('[name=active]', d).checked; body.edi_id = v('edi_id'); body.edi_qualifier = v('edi_qualifier'); await api('/api/admin/wholesalers/' + w.id, { method: 'PUT', body }); d.close(); toast('Saved'); }
       refreshList();
     } catch (e) { fail(e); }
   };
@@ -659,6 +671,26 @@ function staffCredentials(name, username, password) {
   $('#copy', d).onclick = () => navigator.clipboard.writeText(msg).then(() => toast('Copied')).catch(() => toast('Select the text and copy it', true));
 }
 
+// load a customer's EDI 850 into this round
+async function edi850Dialog(round) {
+  let ws; try { ws = await api('/api/admin/wholesalers'); } catch (e) { return fail(e); }
+  const d = dialog(`<div class="dlg-head"><h2>Upload an EDI 850 purchase order</h2></div><div class="dlg-body stack">
+    <p class="small muted" style="margin:0">Loads an X12 850 (004010) into <b>${esc(round.name)}</b> as the customer's order, replacing any unsigned lines. The customer then reviews and signs the PO in the portal. Lines are matched on our item number (PO1 qualifier VN).</p>
+    <label class="field">Customer<select id="ecust"><option value="">Match by the EDI ID in the file</option>${ws.map((w) => `<option value="${w.id}">${esc(w.business_name)}</option>`).join('')}</select></label>
+    <div id="eres"></div></div>
+    <div class="dlg-foot"><button data-close>Close</button><button class="primary" id="epick">Choose EDI file…</button></div>`, { wide: true });
+  $('#epick', d).onclick = async () => {
+    const f = await pickFile('.edi,.x12,.txt,.850,text/plain'); if (!f) return;
+    try {
+      const r = await api(`/api/admin/edi/850?round=${round.id}&customer=${$('#ecust', d).value}`, { method: 'POST', body: f });
+      $('#eres', d).innerHTML = `<div class="notice good"><b>PO ${esc(r.po_number)} loaded for ${esc(r.customer)}</b>: ${Object.keys(r.lines).length} items, ${Object.values(r.lines).reduce((a, b) => a + b, 0)} cases.${r.was_signed ? ' Their earlier signature was cleared, so they need to sign again.' : ' They need to sign the PO in the portal.'}</div>
+        ${r.unmatched.length ? `<div class="notice bad small"><b>${r.unmatched.length} line(s) not on the product list:</b><ul class="flag-list">${r.unmatched.map((u) => `<li>Line ${esc(u.line)}: ${esc(u.ids)} ${u.description ? '— ' + esc(u.description) : ''} (${esc(u.qty)} ${esc(u.uom)})</li>`).join('')}</ul></div>` : ''}
+        ${r.warnings.length ? `<div class="notice small"><ul class="flag-list">${r.warnings.map((w) => `<li>${esc(w)}</li>`).join('')}</ul></div>` : ''}`;
+      showOrders();
+    } catch (e) { $('#eres', d).innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; }
+  };
+}
+
 // add a single product to a round
 function addItemDialog(roundId) {
   const d = dialog(`<div class="dlg-head"><h2>Add item to the list</h2></div><div class="dlg-body form-grid">
@@ -712,6 +744,13 @@ async function showSettings() {
           <span class="small muted">A customer whose business or affiliated businesses match one of these, or another customer, is flagged when you review them.</span></label>
         ${f('default_location_radius', 'Default sign-in distance from the customer\'s ZIP (miles)', 'number')}
       </div></div>
+      <div class="card"><h2>EDI</h2>
+        <p class="small muted">Customers can send X12 850 purchase orders (004010) and download 855 acknowledgments, 856 ship notices and 810 invoices. Files are exchanged through the portal, so no EDI provider is needed. Give customers your EDI ID so their system addresses files to you.</p>
+        <div class="form-grid">
+          ${f('edi_id', 'Your EDI ID (ISA sender/receiver, up to 15 characters)')}${f('edi_qualifier', 'ID qualifier (ZZ = mutually defined, 01 = DUNS, 12 = phone)')}
+          <label class="field">Mode<select name="edi_test"><option value="0" ${s.edi_test !== '1' ? 'selected' : ''}>Production (P)</option><option value="1" ${s.edi_test === '1' ? 'selected' : ''}>Test (T)</option></select></label>
+          ${f('next_edi_control', 'Next interchange control number', 'number')}
+        </div></div>
       <div class="card"><h2>Portal message</h2><p class="small muted">Shown at the top of every wholesaler's home page (optional).</p><textarea name="portal_notice" rows="2">${esc(s.portal_notice)}</textarea></div>
       <div><button class="primary">Save settings</button></div>
     </form>`;

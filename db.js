@@ -176,6 +176,9 @@ addColumn('users', 'terms_accepted_at', 'TEXT');
 addColumn('users', 'terms_name', 'TEXT');
 addColumn('users', 'terms_ip', 'TEXT');
 addColumn('users', 'created_by', 'INTEGER');
+addColumn('users', 'edi_id', 'TEXT');          // their EDI interchange ID (ISA06 on files they send)
+addColumn('users', 'edi_qualifier', "TEXT NOT NULL DEFAULT 'ZZ'");
+addColumn('orders', 'edi_ref', 'TEXT');          // where an order came from EDI: interchange + PO
 addColumn('sessions', 'location_ok', 'INTEGER NOT NULL DEFAULT 1');
 // uploads by staff wait for the owner
 addColumn('documents', 'status', "TEXT NOT NULL DEFAULT 'approved'");   // pending | approved | rejected
@@ -281,6 +284,10 @@ const DEFAULT_SETTINGS = {
   terms: DEFAULT_TERMS,
   portal_terms: DEFAULT_PORTAL_TERMS,
   competitors: '',
+  edi_id: '',
+  edi_qualifier: 'ZZ',
+  edi_test: '0',
+  next_edi_control: '1',
   default_location_radius: '50',
   portal_notice: '',
 };
