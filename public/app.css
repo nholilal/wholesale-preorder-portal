@@ -171,3 +171,10 @@ td.sug { background: #fbf6ec; }
 .badge.approved { background: var(--good-bg); color: var(--good); }
 .badge.rejected { background: var(--bad-bg); color: var(--bad); }
 .badge.not_submitted { background: #eee; color: #555; }
+
+.terms-box { white-space: pre-wrap; max-height: 260px; overflow-y: auto; border: 1px solid var(--line); border-radius: 8px; padding: .75rem; background: var(--paper); font-size: .85rem; line-height: 1.45; }
+.aff { background: var(--paper); padding: .75rem; }
+.flag-list { margin: .25rem 0 0; padding-left: 1.1rem; }
+
+body.staff .owner-only { display: none !important; }
+.tab-count { background: var(--accent); color: #fff; border-radius: 999px; font-size: .7rem; padding: 0 .4rem; margin-left: .2rem; }

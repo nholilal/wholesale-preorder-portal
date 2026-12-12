@@ -3,8 +3,10 @@ let ME;
 const view = $('#view');
 
 (async function init() {
-  try { ME = (await loadMe()).user; } catch { return; }
-  if (ME.role === 'admin') { $('#who').innerHTML = 'Admin preview · <a href="/admin" style="color:#fff">Back office</a>'; }
+  let me; try { me = await loadMe(); } catch { return; }
+  if (me.location_required) { location.href = '/login'; return; }
+  ME = me.user; ME.needs = me.needs || [];
+  if (ME.role === 'admin' || ME.role === 'staff') { $('#who').innerHTML = 'Admin preview · <a href="/admin" style="color:#fff">Back office</a>'; }
   else $('#who').textContent = ME.business_name || ME.username;
   $('#brand').textContent = COMPANY.name || 'Pre-Order Portal';
   document.title = (COMPANY.name || 'Pre-Order') + ' — Wholesaler Portal';
@@ -15,101 +17,112 @@ const view = $('#view');
 function route() {
   const [name, id] = location.hash.slice(1).split('/');
   window.scrollTo(0, 0);
-  if (ME.role === 'wholesaler' && ME.verification_status !== 'approved') return showOnboarding(name === 'edit').catch(fail);
+  if (ME.role === 'wholesaler' && ME.needs.length) return showOnboarding(name === 'edit').catch(fail);
   if (name === 'order' && id) return showOrder(id).catch(fail);
   if (name === 'sign' && id) return showSign(id).catch(fail);
   return showHome().catch(fail);
 }
 
-// ---------------- business verification (before first order) ----------------
-const DOCS = { business_license: 'Business license', resale_certificate: 'Resale certificate' };
+// ---------------- account set-up: details, affiliated businesses, portal terms ----------------
+const REL = { owner: 'Owner', partner: 'Partner', director: 'Director / manager', employee: 'Employee', family: 'Family member runs it', investor: 'Investor', other: 'Other' };
 async function showOnboarding(forceEdit = false) {
   const p = await api('/api/my/profile');
-  ME.verification_status = p.verification_status;
-  if (p.verification_status === 'approved') { location.hash = ''; return route(); }
-  const st = p.verification_status;
-  if (st === 'pending' && !forceEdit) {
+  ME.needs = p.needs;
+  if (!p.needs.length) { location.hash = ''; return route(); }
+  const needDetails = p.needs.includes('details') || (forceEdit && p.verification_status !== 'approved');
+  const needTerms = p.needs.includes('terms') || needDetails;
+  if (!needDetails && !needTerms) {
     view.innerHTML = `
-      <h1>Thanks, we're checking your details</h1>
-      <div class="notice info">We're reviewing your business license and resale certificate. You'll be able to see the order form and place orders as soon as you're approved. This usually takes one business day.</div>
+      <h1>Thanks, we're checking your account</h1>
+      <div class="notice info">We've got your details and signed terms. Our team is checking your business documents. You'll be able to see the order form and place orders as soon as you're approved, usually within one business day.</div>
       <div class="card stack" style="margin-top:1rem">${summaryHtml(p)}
-        <div class="row"><a class="btn" href="#edit">Change details or documents</a></div></div>`;
+        ${p.verification_status !== 'approved' ? '<div class="row"><a class="btn" href="#edit">Change my details</a></div>' : ''}</div>`;
     return;
   }
+  const detailsOnlyAff = !needDetails ? false : p.verification_status === 'approved';
+  const termsOnly = !needDetails;
   view.innerHTML = `
-    <h1>Set up your wholesale account</h1>
-    <p class="muted">Before you can order, we need to confirm you're a registered business that buys for resale. Fill in the details below and upload both documents. We'll review them and let you know.</p>
-    ${st === 'rejected' ? `<div class="notice bad" style="margin-bottom:1rem"><b>We couldn't approve your account yet.</b>${p.verification_note ? `<div style="margin-top:.3rem;white-space:pre-wrap">${esc(p.verification_note)}</div>` : ''}<div class="small" style="margin-top:.3rem">Please fix this and submit again.</div></div>` : ''}
-    ${st === 'pending' ? `<div class="notice info" style="margin-bottom:1rem">Your details are with us for review. If you change anything, press <b>Submit for review</b> again.</div>` : ''}
+    <h1>${termsOnly ? 'Our portal terms have changed' : 'Set up your wholesale account'}</h1>
+    <p class="muted">${termsOnly ? 'Please read and accept the updated terms to continue.' : 'Before you can order, please confirm your business details, tell us about any other businesses you’re involved in, and sign our portal terms. Our team checks your business license and resale certificate separately.'}</p>
+    ${p.verification_status === 'rejected' && p.verification_note ? `<div class="notice bad" style="margin-bottom:1rem"><b>Please check the following:</b><div style="white-space:pre-wrap;margin-top:.3rem">${esc(p.verification_note)}</div></div>` : ''}
     <form id="ob" class="stack">
-      <div class="card stack">
-        <h2>About your business</h2>
+      ${termsOnly ? '' : `
+      <div class="card stack" ${detailsOnlyAff ? 'style="display:none"' : ''}>
+        <h2>1. Your business</h2>
         <div class="form-grid">
-          <label class="field">Business name *<input name="business_name" value="${esc(p.business_name || '')}" required></label>
+          <label class="field">Business name<input value="${esc(p.business_name || '')}" disabled></label>
           <label class="field">Website *<input name="website" inputmode="url" autocapitalize="none" placeholder="www.yourbusiness.com" value="${esc(p.website || '')}"></label>
           <label class="field full">Short description of your business *
-            <textarea name="business_description" rows="4" maxlength="1000" placeholder="e.g. Two African grocery stores in Houston and an online shop. We sell South African pantry foods, snacks and drinks.">${esc(p.business_description || '')}</textarea>
+            <textarea name="business_description" rows="3" maxlength="1000" placeholder="e.g. Two African grocery stores in Houston and an online shop selling South African pantry foods, snacks and drinks.">${esc(p.business_description || '')}</textarea>
             <span class="small muted" id="desc-count"></span></label>
-          <label class="field">Contact name<input name="contact_name" value="${esc(p.contact_name || '')}"></label>
+          <label class="field">Your name<input name="contact_name" value="${esc(p.contact_name || '')}"></label>
           <label class="field">Email<input name="email" type="email" value="${esc(p.email || '')}"></label>
           <label class="field">Phone<input name="phone" type="tel" value="${esc(p.phone || '')}"></label>
           <label class="field full">Business address<textarea name="address" rows="2">${esc(p.address || '')}</textarea></label>
         </div>
       </div>
       <div class="card stack">
-        <h2>Documents</h2>
-        <p class="small muted" style="margin:0">PDF, JPG or PNG, up to 10 MB each. A clear phone photo is fine.</p>
-        ${Object.entries(DOCS).map(([k, label]) => docRow(k, label, p.documents[k])).join('')}
-        <div class="form-grid">
-          <label class="field">Business license number<input name="license_number" value="${esc(p.license_number || '')}"></label>
-          <label class="field">Resale certificate / seller's permit number<input name="resale_cert_number" value="${esc(p.resale_cert_number || '')}"></label>
-          <label class="field">State that issued the certificate<input name="resale_cert_state" placeholder="e.g. TX" value="${esc(p.resale_cert_state || '')}"></label>
-          <label class="field">Certificate expiry date (if it has one)<input name="resale_cert_expiry" type="date" value="${esc(p.resale_cert_expiry || '')}"></label>
-        </div>
+        <h2>2. Other businesses you're involved in</h2>
+        <p class="small muted" style="margin:0">List every other business you or your family own, manage, work for or have money in, especially any that import, distribute or sell food or groceries. We ask so we don't supply competitors through linked businesses.</p>
+        <div id="affs" class="stack"></div>
+        <div class="row"><button type="button" class="small" id="add-aff">+ Add a business</button></div>
+        <label class="row" style="flex-wrap:nowrap"><input type="checkbox" name="affiliates_none" ${p.affiliates_none ? 'checked' : ''}> I'm not involved in any other business</label>
+      </div>`}
+      <div class="card stack">
+        <h2>${termsOnly ? 'Portal terms' : '3. Sign our portal terms'}</h2>
+        <div class="terms-box">${esc(p.terms.text)}</div>
+        <label class="row" style="align-items:flex-start;flex-wrap:nowrap"><input type="checkbox" name="accept" style="margin-top:.2rem"> <span>I have read and accept these terms on behalf of <b>${esc(p.business_name)}</b>, and the information I've given is true.</span></label>
+        <label class="field">Type your full name to sign *<input name="sign_name" autocomplete="name" value="${esc(p.contact_name && p.contact_name.includes(' ') ? p.contact_name : '')}"></label>
       </div>
       <div id="ob-err" class="notice bad hidden"></div>
-      <div class="row"><button class="primary" id="ob-submit">Submit for review</button><span class="small muted" id="ob-state"></span></div>
+      <div class="row"><button class="primary" id="ob-submit">${termsOnly ? 'Accept and continue' : 'Sign and submit'}</button></div>
     </form>`;
   const form = $('#ob');
-  const count = () => { const n = form.business_description.value.trim().length; $('#desc-count').textContent = n < 20 ? `${20 - n} more characters needed` : `${n} / 1000`; };
-  form.business_description.addEventListener('input', count); count();
-  const body = () => Object.fromEntries(['business_name', 'website', 'business_description', 'contact_name', 'email', 'phone', 'address', 'license_number', 'resale_cert_number', 'resale_cert_state', 'resale_cert_expiry'].map((n) => [n, form[n].value]));
-  form.addEventListener('click', async (e) => {
-    const b = e.target.closest('button[data-upload]'); if (!b) return;
-    e.preventDefault();
-    const f = await pickFile('.pdf,.jpg,.jpeg,.png,application/pdf,image/jpeg,image/png'); if (!f) return;
-    if (f.size > 10 * 1024 * 1024) return toast('That file is over 10 MB', true);
-    b.disabled = true; b.textContent = 'Uploading…';
-    try {
-      await api('/api/my/profile', { method: 'PUT', body: body() }).catch(() => {});
-      const np = await api(`/api/my/documents?kind=${b.dataset.upload}&filename=${encodeURIComponent(f.name)}`, { method: 'POST', body: f });
-      $(`#doc-${b.dataset.upload}`).outerHTML = docRow(b.dataset.upload, DOCS[b.dataset.upload], np.documents[b.dataset.upload]);
-      toast('Uploaded');
-    } catch (err) { fail(err); b.disabled = false; b.textContent = 'Upload'; }
-  });
+  if (!termsOnly) {
+    const count = () => { const n = form.business_description.value.trim().length; $('#desc-count').textContent = n < 20 ? `${20 - n} more characters needed` : `${n} / 1000`; };
+    form.business_description.addEventListener('input', count); count();
+    const addAff = (a = {}) => {
+      const div = document.createElement('div'); div.className = 'aff card';
+      div.innerHTML = `<div class="form-grid">
+        <label class="field">Business name *<input data-f="name" value="${esc(a.name || '')}"></label>
+        <label class="field">Your connection<select data-f="relationship">${Object.entries(REL).map(([k, v]) => `<option value="${k}" ${a.relationship === k ? 'selected' : ''}>${v}</option>`).join('')}</select></label>
+        <label class="field">What it does<input data-f="business_type" placeholder="e.g. grocery store, importer, restaurant" value="${esc(a.business_type || '')}"></label>
+        <label class="field">Website<input data-f="website" inputmode="url" autocapitalize="none" value="${esc(a.website || '')}"></label>
+        <label class="field">City / state<input data-f="location" value="${esc(a.location || '')}"></label>
+        <div class="field" style="justify-content:flex-end"><button type="button" class="small danger" data-rm>Remove</button></div></div>`;
+      $('[data-rm]', div).onclick = () => div.remove();
+      $('#affs').appendChild(div);
+      form.affiliates_none.checked = false;
+    };
+    (p.affiliates || []).forEach(addAff);
+    $('#add-aff').onclick = () => addAff();
+    form.affiliates_none.addEventListener('change', () => { if (form.affiliates_none.checked && $$('#affs .aff').length && confirm('Remove the businesses you listed?')) $('#affs').innerHTML = ''; });
+  }
   form.addEventListener('submit', async (e) => {
     e.preventDefault();
     $('#ob-err').classList.add('hidden');
+    const body = { terms_only: termsOnly, terms: { accept: form.accept.checked, name: form.sign_name.value, version: p.terms.version } };
+    if (!termsOnly) {
+      Object.assign(body, Object.fromEntries(['website', 'business_description', 'contact_name', 'email', 'phone', 'address'].map((n) => [n, form[n].value])));
+      body.affiliates = $$('#affs .aff').map((d) => Object.fromEntries($$('[data-f]', d).map((i) => [i.dataset.f, i.value])));
+      body.affiliates_none = form.affiliates_none.checked;
+    }
     try {
-      await api('/api/my/profile', { method: 'PUT', body: body() });
-      await api('/api/my/verification/submit', { method: 'POST', body: {} });
-      ME.verification_status = 'pending'; location.hash = ''; showOnboarding();
-      toast('Submitted. We’ll review your details shortly.');
-    } catch (err) { $('#ob-err').textContent = err.message; $('#ob-err').classList.remove('hidden'); }
+      const r = await api('/api/my/onboarding', { method: 'POST', body });
+      ME.needs = r.needs; location.hash = '';
+      toast(r.needs.length ? 'Thank you. We’ll review your account shortly.' : 'Thank you. You can order now.');
+      route();
+    } catch (err) { $('#ob-err').textContent = err.message; $('#ob-err').classList.remove('hidden'); $('#ob-err').scrollIntoView({ block: 'center' }); }
   });
-}
-function docRow(kind, label, d) {
-  return `<div class="row doc-row" id="doc-${kind}">
-    <div style="flex:1;min-width:180px"><b>${esc(label)} *</b><div class="small ${d ? '' : 'muted'}">${d ? `✓ <a href="/api/my/documents/${d.id}" target="_blank" rel="noopener">${esc(d.filename)}</a> · uploaded ${fmtDateTime(d.uploaded_at)}` : 'Not uploaded yet'}</div></div>
-    <button class="${d ? 'small' : 'small primary'}" data-upload="${kind}" type="button">${d ? 'Replace' : 'Upload'}</button></div>`;
 }
 function summaryHtml(p) {
   const row = (k, v) => (v ? `<div><span class="muted small">${k}</span><div>${v}</div></div>` : '');
+  const aff = p.affiliates_none ? 'None' : (p.affiliates || []).map((a) => `${esc(a.name)} <span class="small muted">(${esc(REL[a.relationship] || a.relationship)})</span>`).join('<br>');
   return `<div class="form-grid">
-    ${row('Business', esc(p.business_name))}${row('Website', `<a href="${esc(p.website)}" target="_blank" rel="noopener">${esc(p.website)}</a>`)}
-    <div class="full">${row('About the business', `<span style="white-space:pre-wrap">${esc(p.business_description)}</span>`)}</div>
-    ${Object.entries(DOCS).map(([k, l]) => row(l, p.documents[k] ? `<a href="/api/my/documents/${p.documents[k].id}" target="_blank" rel="noopener">${esc(p.documents[k].filename)}</a>` : '—')).join('')}
-    ${row('Submitted', fmtDateTime(p.submitted_at))}</div>`;
+    ${row('Business', esc(p.business_name))}${row('Website', p.website ? `<a href="${esc(p.website)}" target="_blank" rel="noopener">${esc(p.website)}</a>` : '')}
+    <div class="full">${row('About the business', `<span style="white-space:pre-wrap">${esc(p.business_description || '')}</span>`)}</div>
+    ${row('Other businesses', aff)}
+    ${row('Portal terms', p.terms_accepted_at ? `Signed by ${esc(p.terms_name)}, ${fmtDateTime(p.terms_accepted_at)}` : '')}</div>`;
 }
 
 // ---------------- home ----------------

@@ -2,6 +2,7 @@
 const view = $('#view');
 let ROUNDS = [];
 let ROUND_ID = null;
+let OWNER = false;
 const SUPPLIER_STATUS = { pending: 'Not yet ordered', ordered: 'Ordered', not_available: 'Not available', cancelled: 'Cancelled' };
 const SOURCES = { '': '—', supplier: 'Supplier', purchased: 'Purchased by us', mixed: 'Supplier + purchased' };
 const ACTIONS = ['', 'Allocate in full', 'Share pro-rata across wholesalers', 'Purchase locally to cover shortfall', 'Claim credit from supplier',
@@ -9,8 +10,11 @@ const ACTIONS = ['', 'Allocate in full', 'Share pro-rata across wholesalers', 'P
 
 (async function init() {
   let me; try { me = await loadMe(); } catch { return; }
-  if (me.user.role !== 'admin') { location.href = '/portal'; return; }
-  $('#brand').textContent = (COMPANY.name || 'Back office') + ' · Back office';
+  if (!['admin', 'staff'].includes(me.user.role)) { location.href = '/portal'; return; }
+  OWNER = me.user.role === 'admin';
+  document.body.classList.toggle('staff', !OWNER);
+  $('#brand').textContent = (COMPANY.name || 'Back office') + ' · ' + (OWNER ? 'Back office' : 'Staff: ' + (me.user.contact_name || me.user.username));
+  if (OWNER) refreshApprovalCount();
   await loadRounds();
   $('#round-pick').onchange = (e) => { ROUND_ID = Number(e.target.value); localStorage.setItem('round', ROUND_ID); const [tab] = location.hash.slice(1).split('/'); go(tab || 'rounds'); };
   $$('#tabs button').forEach((b) => (b.onclick = () => go(b.dataset.tab)));
@@ -32,7 +36,9 @@ function route() {
   $$('#tabs button').forEach((b) => b.classList.toggle('active', b.dataset.tab === tab));
   view.className = ['consolidation', 'orders'].includes(tab) ? 'wide' : '';
   if (['consolidation', 'orders', 'rounds'].includes(tab)) loadRounds().catch(() => {});
-  const fn = { rounds: showRounds, consolidation: showConsolidation, orders: showOrders, wholesalers: showWholesalers, settings: showSettings, activity: showActivity }[tab] || showRounds;
+  if (!OWNER && ['approvals', 'team', 'settings', 'activity'].includes(tab)) tab = 'rounds';
+  view.onclick = null;
+  const fn = { rounds: showRounds, consolidation: showConsolidation, orders: showOrders, wholesalers: showWholesalers, approvals: showApprovals, team: showTeam, settings: showSettings, activity: showActivity }[tab] || showRounds;
   fn().catch(fail);
 }
 const needRound = () => { if (!ROUND_ID) { view.innerHTML = '<div class="card">Create an order round first.</div>'; return false; } return true; };
@@ -60,13 +66,14 @@ function roundCard(r) {
       <label class="field full">Important information shown to wholesalers<textarea name="notes" rows="3">${esc(r.notes || '')}</textarea></label>
     </div>
     <div class="row">
-      <button class="primary" data-act="save">Save</button>
+      <button class="primary owner-only" data-act="save">Save</button>
+      <button data-act="additem">Add item</button>
       <button data-act="import">Import products from Excel</button>
-      <button data-act="prices">Reload prices from Excel</button>
+      <button class="owner-only" data-act="prices">Reload prices from Excel</button>
       <a class="btn" href="#consolidation/${r.id}">Consolidated order</a>
       <a class="btn" href="#orders/${r.id}">Orders &amp; invoices</a>
       <span class="spacer"></span>
-      <button class="danger small" data-act="delete">Delete</button>
+      <button class="danger small owner-only" data-act="delete">Delete</button>
     </div></div>`;
 }
 function wireRound(el, id) {
@@ -83,6 +90,7 @@ function wireRound(el, id) {
     try { const r = await api(`/api/admin/rounds/${id}/import${replace ? '?replace=1' : ''}`, { method: 'POST', body: f }); toast(`Imported ${r.imported} products`); if (r.no_price && r.no_price.length) alert(`Prices taken from ${r.price_source || 'nowhere'}.\n\n${r.no_price.length} product(s) have no price in the file:\n` + r.no_price.slice(0, 15).join('\n') + (r.no_price.length > 15 ? `\n…and ${r.no_price.length - 15} more` : '')); showRounds(); }
     catch (e) { fail(e); }
   };
+  $('[data-act=additem]', el).onclick = () => addItemDialog(id);
   $('[data-act=prices]', el).onclick = async () => {
     const f = await pickFile('.xlsx'); if (!f) return;
     try {
@@ -309,11 +317,11 @@ async function showOrders() {
       <td class="num">${o.status === 'signed' ? (o.unallocated ? `<span class="badge flag">${o.unallocated} lines</span>` : '<span class="badge good">Done</span>') : ''}</td>
       <td><input class="cell" type="date" data-f="delivery_date" value="${esc(o.delivery_date || '')}" ${o.status === 'draft' ? 'disabled' : ''}></td>
       <td class="num">${o.status === 'draft' ? '' : money(o.invoice_subtotal)}</td>
-      <td><input class="cell n" type="number" min="0" step="0.01" data-f="shipping_cost" value="${o.shipping_cost ? Number(o.shipping_cost).toFixed(2) : ''}" placeholder="0.00" ${o.status === 'draft' ? 'disabled' : ''}></td>
+      <td><input class="cell n" type="number" min="0" step="0.01" data-f="shipping_cost" value="${o.shipping_cost ? Number(o.shipping_cost).toFixed(2) : ''}" placeholder="0.00" ${o.status === 'draft' || !OWNER ? 'disabled' : ''}></td>
       <td class="num">${o.status === 'draft' ? '' : money(o.tax)}</td>
       <td class="num"><b>${o.status === 'draft' ? '' : money(o.invoice_total)}</b></td>
       <td class="small" style="white-space:nowrap">${o.invoice_number ? `<a href="/doc?order=${o.id}&type=invoice">${esc(o.invoice_number)}</a><div class="muted">due ${fmtDate(o.invoice_due)}</div>` : ''}</td>
-      <td style="text-align:center">${o.status === 'invoiced' ? `<input type="checkbox" data-f="paid" ${o.paid ? 'checked' : ''}>` : ''}</td>
+      <td style="text-align:center">${o.status === 'invoiced' ? `<input type="checkbox" data-f="paid" ${o.paid ? 'checked' : ''} ${OWNER ? '' : 'disabled'}>` : ''}</td>
     </tr>`).join('') || '<tr><td colspan="14" class="muted" style="padding:1.5rem">No orders yet.</td></tr>'}
     </tbody></table></div>
     ${missing.length ? `<div class="card" style="margin-top:1rem"><h3>No order yet from ${missing.length} wholesaler${missing.length > 1 ? 's' : ''}</h3><p class="small">${missing.map((m) => esc(m.business_name) + (m.email ? ` &lt;${esc(m.email)}&gt;` : '')).join(' · ')}</p></div>` : ''}`;
@@ -345,9 +353,9 @@ function orderActions(o) {
   const b = [];
   if (o.line_count) b.push(`<button class="small" data-a="detail">Lines</button>`);
   if (o.status !== 'draft') b.push(`<a class="btn small" href="/doc?order=${o.id}&type=po">PO</a>`);
-  if (o.status === 'signed') b.push(`<button class="small primary" data-a="confirm">Confirm final</button>`);
+  if (o.status === 'signed' && OWNER) b.push(`<button class="small primary" data-a="confirm">Confirm final</button>`);
   if (['confirmed', 'invoiced'].includes(o.status)) b.push(`<a class="btn small" href="/doc?order=${o.id}&type=confirmation">Final</a>`);
-  if (o.status === 'confirmed') b.push(`<button class="small accent" data-a="invoice">Invoice</button>`);
+  if (o.status === 'confirmed' && OWNER) b.push(`<button class="small accent" data-a="invoice">Invoice</button>`);
   if (o.line_count) b.push(`<button class="small" data-a="xlsx" title="Download Excel">⬇</button>`);
   return b.join(' ');
 }
@@ -392,23 +400,27 @@ async function orderDialog(id) {
 // ======================= WHOLESALERS =======================
 async function showWholesalers() {
   const list = await api('/api/admin/wholesalers');
+  const pend = list.filter((w) => w.verification_status === 'pending').length;
   view.innerHTML = `
-    <div class="row" style="margin-bottom:1rem"><h1 style="margin:0">Wholesaler logins</h1><span class="spacer"></span><button class="primary" id="add">Add wholesaler</button></div>
-    <p class="muted" style="margin-top:0">Each wholesaler gets their own username and password, and only ever sees their own orders. When they first sign in they upload their business license and resale certificate, and they can't order until you approve them.</p>
-    ${pendingCount(list) ? `<div class="notice" style="margin-bottom:1rem"><b>${pendingCount(list)} wholesaler${pendingCount(list) > 1 ? 's are' : ' is'} waiting for approval.</b> Click <b>Review</b> to check their documents.</div>` : ''}
-    <div class="table-wrap"><table><thead><tr><th>Business</th><th>Username</th><th>Contact</th><th>Verification</th><th class="num">Past orders</th><th>Login</th><th></th></tr></thead><tbody>
-    ${list.map((w) => `<tr data-id="${w.id}"><td><b>${esc(w.business_name)}</b>${w.website ? `<div class="small"><a href="${esc(w.website)}" target="_blank" rel="noopener">${esc(w.website.replace(/^https?:\/\//, ''))}</a></div>` : ''}</td>
-      <td><code>${esc(w.username)}</code></td><td class="small">${esc(w.contact_name || '')}<br>${esc(w.email || '')}<br>${esc(w.phone || '')}</td>
+    <div class="row" style="margin-bottom:1rem"><h1 style="margin:0">Customers</h1><span class="spacer"></span><button class="primary" id="add">Add customer</button></div>
+    <p class="muted" style="margin-top:0">Each customer gets their own login and only sees their own orders. Your team uploads their business license and resale certificate here. On first sign-in the customer confirms their details, lists any other businesses they're involved in and signs the portal terms. They sign in with a password plus a location check against their ZIP code(s), and can only order once ${OWNER ? 'you approve them' : 'the owner approves them'}.</p>
+    ${!OWNER ? '<div class="notice info" style="margin-bottom:1rem">Customers you add, and documents or order history you upload, wait for the owner to approve them.</div>' : ''}
+    ${OWNER && pend ? `<div class="notice" style="margin-bottom:1rem"><b>${pend} customer${pend > 1 ? 's are' : ' is'} waiting for approval.</b> <a href="#approvals">See Approvals</a></div>` : ''}
+    <div class="table-wrap"><table><thead><tr><th>Business</th><th>Username</th><th>Status</th><th>Documents</th><th>Signed terms</th><th>Sign-in area</th><th class="num">Past orders</th><th></th></tr></thead><tbody>
+    ${list.map((w) => `<tr data-id="${w.id}"><td><b>${esc(w.business_name)}</b>${w.website ? `<div class="small"><a href="${esc(w.website)}" target="_blank" rel="noopener">${esc(w.website.replace(/^https?:\/\//, ''))}</a></div>` : ''}${w.active ? '' : '<div><span class="badge bad">Login disabled</span></div>'}</td>
+      <td><code>${esc(w.username)}</code></td>
       <td>${VERIFY_BADGE(w)}${certWarn(w)}</td>
-      <td class="num">${int(w.history_orders)}</td>
-      <td>${w.active ? '<span class="badge good">Active</span>' : '<span class="badge bad">Disabled</span>'}</td>
-      <td style="white-space:nowrap"><button class="small ${w.verification_status === 'pending' ? 'primary' : ''}" data-a="review">Review</button> <button class="small" data-a="history">Order history</button> <button class="small" data-a="edit">Edit</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="7" class="muted" style="padding:1.5rem">No wholesalers yet. Add your first one.</td></tr>'}
+      <td class="small">${w.doc_kinds >= 2 ? '✓ Both' : `${w.doc_kinds} of 2`}${w.pending_docs ? `<div><span class="badge pending">${w.pending_docs} to approve</span></div>` : ''}</td>
+      <td class="small">${w.terms_current ? '✓ Signed' : w.terms_version ? 'Needs to re-sign' : 'Not yet'}</td>
+      <td class="small">${w.location_check ? (w.zip_codes ? `${esc(w.zip_codes)}<div class="muted">within ${int(w.location_radius)} mi</div>` : '<span style="color:var(--bad)">No ZIP set</span>') : '<span class="muted">Check off</span>'}</td>
+      <td class="num">${int(w.history_orders)}${w.pending_history ? `<div><span class="badge pending">${w.pending_history} to approve</span></div>` : ''}</td>
+      <td style="white-space:nowrap"><button class="small ${w.verification_status === 'pending' && OWNER ? 'primary' : ''}" data-a="review">Customer file</button> <button class="small" data-a="history">Order history</button> <button class="small" data-a="edit">Edit</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="8" class="muted" style="padding:1.5rem">No customers yet. Add your first one.</td></tr>'}
     </tbody></table></div>`;
   $('#add').onclick = () => wholesalerDialog();
   view.querySelector('tbody').addEventListener('click', async (e) => {
     const b = e.target.closest('button[data-a]'); if (!b) return;
     const w = list.find((x) => x.id === Number(b.closest('tr').dataset.id));
-    if (b.dataset.a === 'edit') wholesalerDialog(w);
+    if (b.dataset.a === 'edit') { try { wholesalerDialog(await api(`/api/admin/wholesalers/${w.id}/profile`)); } catch (err) { fail(err); } }
     if (b.dataset.a === 'review') reviewDialog(w);
     if (b.dataset.a === 'history') historyDialog(w);
     if (b.dataset.a === 'pw') {
@@ -418,9 +430,10 @@ async function showWholesalers() {
     }
   });
 }
-const VERIFY_TEXT = { not_submitted: 'Not submitted', pending: 'Waiting for review', approved: 'Approved', rejected: 'Needs changes' };
+const VERIFY_TEXT = { not_submitted: 'Waiting for customer', pending: 'Waiting for approval', approved: 'Approved', rejected: 'Needs changes' };
 const VERIFY_BADGE = (w) => badge(w.verification_status || 'not_submitted', VERIFY_TEXT[w.verification_status] || w.verification_status);
-const pendingCount = (list) => list.filter((w) => w.verification_status === 'pending').length;
+const DOC_NAMES = { business_license: 'Business license', resale_certificate: 'Resale certificate' };
+const REL_NAMES = { owner: 'Owner', partner: 'Partner', director: 'Director / manager', employee: 'Employee', family: 'Family member runs it', investor: 'Investor', other: 'Other' };
 const certWarn = (w) => {
   if (!w.resale_cert_expiry) return '';
   const days = Math.round((new Date(w.resale_cert_expiry + 'T00:00:00') - new Date()) / 864e5);
@@ -428,48 +441,85 @@ const certWarn = (w) => {
   if (days < 60) return `<div class="small" style="color:var(--warn)">Certificate expires ${fmtDate(w.resale_cert_expiry)}</div>`;
   return '';
 };
+async function refreshApprovalCount() {
+  try { const a = await api('/api/admin/approvals'); const el = $('#appr-count'); el.textContent = a.count; el.classList.toggle('hidden', !a.count); return a; } catch { return null; }
+}
 
+// The customer's file: details, declaration, documents, sign-in checks, and the owner's decision
 async function reviewDialog(w) {
   let p; try { p = await api(`/api/admin/wholesalers/${w.id}/profile`); } catch (e) { return fail(e); }
   const row = (k, v) => `<div><div class="small muted">${k}</div><div>${v || '<span class="muted">—</span>'}</div></div>`;
-  const doc = (k, label) => { const d = p.documents[k]; return row(label, d ? `<a href="/api/admin/documents/${d.id}" target="_blank" rel="noopener">${esc(d.filename)}</a> <span class="small muted">· ${Math.round(d.size / 1024)} KB · ${fmtDateTime(d.uploaded_at)}</span>` : '<span style="color:var(--bad)">Not uploaded</span>'); };
-  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(p.business_name)}</h2><div class="small">${VERIFY_BADGE(p)} ${p.submitted_at ? `<span class="muted">submitted ${fmtDateTime(p.submitted_at)}</span>` : ''}</div></div></div>
+  const docBlock = (k) => {
+    const all = p.document_history.filter((d) => d.kind === k);
+    return `<div class="doc-row"><div class="row"><b style="flex:1">${DOC_NAMES[k]}</b><button class="small" data-up="${k}">${all.length ? 'Upload new' : 'Upload'}</button></div>
+      ${all.map((d) => `<div class="row small" style="margin-top:.3rem"><a href="/api/admin/documents/${d.id}" target="_blank" rel="noopener">${esc(d.filename)}</a>
+        <span class="muted">${Math.max(1, Math.round(d.size / 1024))} KB · ${fmtDateTime(d.uploaded_at)}</span> ${badge(d.status, { pending: 'Waiting for owner', approved: 'Approved', rejected: 'Rejected' }[d.status])}
+        ${OWNER && d.status === 'pending' ? `<button class="small primary" data-doc="${d.id}" data-dv="approve">Approve</button><button class="small danger" data-doc="${d.id}" data-dv="reject">Reject</button>` : ''}</div>`).join('') || '<div class="small" style="color:var(--bad)">Not uploaded yet</div>'}</div>`;
+  };
+  const aff = p.affiliates_declared_at ? (p.affiliates_none ? 'None (declared ' + fmtDate(p.affiliates_declared_at) + ')' : `<ul class="flag-list">${p.affiliates.map((a) => `<li><b>${esc(a.name)}</b> — ${esc(REL_NAMES[a.relationship] || a.relationship)}${a.business_type ? ', ' + esc(a.business_type) : ''}${a.location ? ', ' + esc(a.location) : ''}${a.website ? ` · <a href="${esc(/^https?:/i.test(a.website) ? a.website : 'https://' + a.website)}" target="_blank" rel="noopener">${esc(a.website)}</a>` : ''}</li>`).join('')}</ul>`) : '<span class="muted">Customer hasn\'t declared yet</span>';
+  const checks = p.login_checks.map((c) => `<li>${fmtDateTime(c.at)}: ${c.ok ? '✓ allowed' : '<b style="color:var(--bad)">blocked</b>'}${c.distance_mi != null ? ` · ${c.distance_mi} mi from ${esc(c.nearest || '')}` : ''}${!c.ok ? (c.distance_mi != null ? ' · outside allowed area' : c.reason ? ` · ${esc(c.reason)}` : '') : ''}</li>`).join('');
+  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(p.business_name)}</h2><div class="small">${VERIFY_BADGE(p)} ${p.submitted_at ? `<span class="muted">submitted ${fmtDateTime(p.submitted_at)}</span>` : ''} ${p.created_by_name ? `<span class="muted">· added by ${esc(p.created_by_name)}</span>` : ''}</div></div></div>
     <div class="dlg-body stack">
+      ${p.flags.length ? `<div class="notice bad"><b>Possible competitor link</b><ul class="flag-list">${p.flags.map((f) => `<li>${esc(f)}</li>`).join('')}</ul></div>` : ''}
       <div class="form-grid">
         ${row('Website', p.website ? `<a href="${esc(p.website)}" target="_blank" rel="noopener">${esc(p.website)}</a>` : '')}
         ${row('Contact', [esc(p.contact_name || ''), esc(p.email || ''), esc(p.phone || '')].filter(Boolean).join('<br>'))}
         <div class="full">${row('About the business', p.business_description ? `<span style="white-space:pre-wrap">${esc(p.business_description)}</span>` : '')}</div>
-        <div class="full">${row('Address', p.address ? `<span style="white-space:pre-wrap">${esc(p.address)}</span>` : '')}</div>
-        ${doc('business_license', 'Business license')}${row('License number', esc(p.license_number || ''))}
-        ${doc('resale_certificate', 'Resale certificate')}${row('Certificate number / state / expiry', [esc(p.resale_cert_number || ''), esc(p.resale_cert_state || ''), p.resale_cert_expiry ? fmtDate(p.resale_cert_expiry) : ''].filter(Boolean).join(' · '))}
+        <div class="full">${row('Other businesses they\'re involved in', aff)}</div>
+        ${row('Address', p.address ? `<span style="white-space:pre-wrap">${esc(p.address)}</span>` : '')}
+        ${row('Sign-in area', p.location_check ? (p.areas.length ? p.areas.map((a) => `${esc(a.zip)} ${esc(a.place)}`).join('<br>') + `<div class="small muted">within ${int(p.location_radius)} miles</div>` : '<span style="color:var(--bad)">No ZIP set — they can\'t sign in</span>') : 'Location check off')}
+        ${row('Portal terms', p.terms_accepted_at ? `Signed by <b>${esc(p.terms_name)}</b>, ${fmtDateTime(p.terms_accepted_at)}${p.terms_current ? '' : ' <span class="badge pending">old version</span>'}` : 'Not signed yet')}
+        ${row('License / certificate numbers', [p.license_number ? 'License ' + esc(p.license_number) : '', p.resale_cert_number ? 'Certificate ' + esc(p.resale_cert_number) : '', esc(p.resale_cert_state || ''), p.resale_cert_expiry ? 'expires ' + fmtDate(p.resale_cert_expiry) : ''].filter(Boolean).join(' · '))}
       </div>
-      <div class="notice small"><b>Before approving, check:</b> the business name and address match on both documents and the website; the certificate hasn't expired; and the resale certificate or seller's permit number is valid on the issuing state's online lookup (most state tax departments have one).</div>
+      <div class="card stack" style="background:var(--paper)"><h3 style="margin:0">Documents</h3>
+        <p class="small muted" style="margin:0">PDF, JPG or PNG, up to 10 MB.${OWNER ? '' : ' Your uploads wait for the owner to approve them.'}</p>
+        ${docBlock('business_license')}${docBlock('resale_certificate')}</div>
+      ${checks ? `<div><div class="small muted">Recent sign-in location checks</div><ul class="flag-list small">${checks}</ul></div>` : ''}
+      ${OWNER ? `<div class="notice small"><b>Before approving, check:</b> the business name and address match on both documents and the website; the certificate hasn't expired; the resale certificate or seller's permit number is valid on the issuing state's online lookup; and none of their other businesses is a competitor.</div>
       ${p.verification_note ? `<div class="small"><b>Last note:</b> ${esc(p.verification_note)}</div>` : ''}
-      <label class="field">Note to the wholesaler (required if you ask for changes)<textarea id="vnote" rows="2" placeholder="e.g. The resale certificate has expired. Please upload the current one."></textarea></label>
+      <label class="field">Note to the customer (required if you ask for changes)<textarea id="vnote" rows="2" placeholder="e.g. Please tell us more about your connection to Example Foods."></textarea></label>` : ''}
     </div>
     <div class="dlg-foot"><button data-close>Close</button>
-      ${p.verification_status === 'approved' ? '<button class="danger" data-v="reopen" title="They will have to submit documents again before ordering">Ask for new documents</button>' : '<button class="danger" data-v="reject">Ask for changes</button>'}
-      ${p.verification_status !== 'approved' ? '<button class="primary" data-v="approve">Approve</button>' : ''}</div>`, { wide: true });
+      ${OWNER ? (p.verification_status === 'approved' ? '<button class="danger" data-v="reopen" title="They will have to be approved again before ordering">Withdraw approval</button>' : '<button class="danger" data-v="reject">Ask for changes</button><button class="primary" data-v="approve">Approve customer</button>') : ''}</div>`, { wide: true });
   d.addEventListener('click', async (e) => {
+    const up = e.target.closest('button[data-up]');
+    if (up) {
+      const f = await pickFile('.pdf,.jpg,.jpeg,.png'); if (!f) return;
+      if (f.size > 10 * 1024 * 1024) return toast('That file is over 10 MB', true);
+      try { await api(`/api/admin/wholesalers/${w.id}/documents?kind=${up.dataset.up}&filename=${encodeURIComponent(f.name)}`, { method: 'POST', body: f }); d.close(); toast(OWNER ? 'Uploaded' : 'Uploaded. The owner will approve it.'); reviewDialog(w); refreshList(); } catch (err) { fail(err); }
+      return;
+    }
+    const dv = e.target.closest('button[data-dv]');
+    if (dv) { try { await api(`/api/admin/documents/${dv.dataset.doc}/review`, { method: 'POST', body: { decision: dv.dataset.dv } }); d.close(); reviewDialog(w); refreshList(); } catch (err) { fail(err); } return; }
     const b = e.target.closest('button[data-v]'); if (!b) return;
     const decision = b.dataset.v;
-    if (decision === 'approve' && (!p.documents.business_license || !p.documents.resale_certificate) && !confirm('Some documents are missing. Approve anyway?')) return;
-    try { await api(`/api/admin/wholesalers/${w.id}/verify`, { method: 'POST', body: { decision, note: $('#vnote', d).value } }); d.close(); toast(decision === 'approve' ? 'Approved — they can order now' : 'Sent back to the wholesaler'); showWholesalers(); }
+    if (decision === 'approve') {
+      const warn = [];
+      if (!p.documents.business_license || !p.documents.resale_certificate) warn.push('a document is missing');
+      if (!p.affiliates_declared_at || !p.terms_current) warn.push('the customer hasn\'t finished their declaration and terms yet (they\'ll be asked before ordering)');
+      if (p.flags.length) warn.push('there is a possible competitor link');
+      if (warn.length && !confirm('Approve anyway?\n\n- ' + warn.join('\n- '))) return;
+    }
+    try { await api(`/api/admin/wholesalers/${w.id}/verify`, { method: 'POST', body: { decision, note: $('#vnote', d)?.value || '' } }); d.close(); toast(decision === 'approve' ? 'Approved' : 'Saved'); refreshList(); }
     catch (err) { fail(err); }
   });
 }
+const refreshList = () => { const [tab] = location.hash.slice(1).split('/'); if (tab === 'approvals') showApprovals(); else showWholesalers(); if (OWNER) refreshApprovalCount(); };
 
 async function historyDialog(w) {
   let h; try { h = await api(`/api/admin/wholesalers/${w.id}/history`); } catch (e) { return fail(e); }
-  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(w.business_name)} — order history</h2><div class="small muted">Used for the "Last order" and "Suggested" columns on their order form. The 4 most recent orders drive the suggestion.</div></div></div>
+  let used = 0;
+  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(w.business_name)} — order history</h2><div class="small muted">Used for the "Last order" and "Suggested" columns on their order form. The 4 most recent approved orders drive the suggestion.</div></div></div>
     <div class="dlg-body stack">
       <div class="table-wrap"><table><thead><tr><th>Date</th><th>Order</th><th>From</th><th class="num">Lines</th><th class="num">Cases</th><th></th></tr></thead><tbody>
-      ${h.map((o, i) => `<tr><td>${fmtDate(o.date)}</td><td>${esc(o.label)}${i < 4 ? ' <span class="badge open">used</span>' : ''}</td><td class="small">${o.source === 'portal' ? 'Ordered here' : 'Uploaded'}</td><td class="num">${int(o.lines)}</td><td class="num">${int(o.cases)}</td>
-        <td>${o.source === 'upload' ? `<button class="small danger" data-del="${o.id}">Remove</button>` : ''}</td></tr>`).join('') || '<tr><td colspan="6" class="muted" style="padding:1rem">No past orders yet.</td></tr>'}
+      ${h.map((o) => { const inUse = o.status === 'approved' && used++ < 4; return `<tr><td>${fmtDate(o.date)}</td><td>${esc(o.label)} ${o.status !== 'approved' ? badge(o.status, { pending: 'Waiting for owner', rejected: 'Rejected' }[o.status]) : inUse ? '<span class="badge open">used</span>' : ''}</td>
+        <td class="small">${o.source === 'portal' ? 'Ordered here' : 'Uploaded' + (o.by_name ? ' by ' + esc(o.by_name) : '')}</td><td class="num">${int(o.lines)}</td><td class="num">${int(o.cases)}</td>
+        <td style="white-space:nowrap">${OWNER && o.status === 'pending' ? `<button class="small primary" data-hv="approve" data-id="${o.id}">Approve</button> <button class="small danger" data-hv="reject" data-id="${o.id}">Reject</button>` : ''}
+          ${o.source === 'upload' && (OWNER || o.status !== 'approved') ? ` <button class="small danger" data-del="${o.id}">Remove</button>` : ''}</td></tr>`; }).join('') || '<tr><td colspan="6" class="muted" style="padding:1rem">No past orders yet.</td></tr>'}
       </tbody></table></div>
       <div class="card stack" style="background:var(--paper)">
         <h3 style="margin:0">Upload a previous order</h3>
-        <p class="small muted" style="margin:0">An Excel file with an <b>Item Number</b> column and a quantity column (<b>Order</b>, <b>Qty</b> or <b>Cases</b>), such as a filled-in pre-order form. If the file has a <b>Date</b> column (e.g. a sales history export), it's split into one order per date and the date below is ignored.</p>
+        <p class="small muted" style="margin:0">An Excel file with an <b>Item Number</b> column and a quantity column (<b>Order</b>, <b>Qty</b> or <b>Cases</b>), such as a filled-in pre-order form. If the file has a <b>Date</b> column (e.g. a sales history export), it's split into one order per date and the date below is ignored.${OWNER ? '' : ' Your upload waits for the owner to approve it.'}</p>
         <div class="form-grid">
           <label class="field">Order date<input type="date" id="hdate"></label>
           <label class="field">Name (optional)<input id="hlabel" placeholder="e.g. October 2026 pre-order"></label>
@@ -482,41 +532,149 @@ async function historyDialog(w) {
     const f = await pickFile('.xlsx'); if (!f) return;
     try {
       const r = await api(`/api/admin/wholesalers/${w.id}/history?date=${encodeURIComponent($('#hdate', d).value)}&label=${encodeURIComponent($('#hlabel', d).value)}`, { method: 'POST', body: f });
-      d.close(); toast(`Added ${r.orders} order${r.orders > 1 ? 's' : ''} (${r.lines} lines)${r.skipped_undated ? ` — ${r.skipped_undated} rows had no date and were skipped` : ''}`);
-      historyDialog(w); showWholesalers();
+      d.close(); toast(`Added ${r.orders} order${r.orders > 1 ? 's' : ''} (${r.lines} lines)${r.status === 'pending' ? ', waiting for owner approval' : ''}${r.skipped_undated ? ` — ${r.skipped_undated} rows had no date and were skipped` : ''}`);
+      historyDialog(w); refreshList();
     } catch (e) { fail(e); }
   };
   d.addEventListener('click', async (e) => {
+    const hv = e.target.closest('button[data-hv]');
+    if (hv) { try { await api(`/api/admin/history/${hv.dataset.id}/review`, { method: 'POST', body: { decision: hv.dataset.hv } }); d.close(); historyDialog(w); refreshList(); } catch (err) { fail(err); } return; }
     const b = e.target.closest('button[data-del]'); if (!b) return;
     if (!confirm('Remove this uploaded order from their history?')) return;
-    try { await api('/api/admin/history/' + b.dataset.del, { method: 'DELETE' }); d.close(); historyDialog(w); showWholesalers(); } catch (err) { fail(err); }
+    try { await api('/api/admin/history/' + b.dataset.del, { method: 'DELETE' }); d.close(); historyDialog(w); refreshList(); } catch (err) { fail(err); }
   });
 }
 
 function wholesalerDialog(w) {
-  const isNew = !w; w = w || { active: 1 };
-  const f = (n, label, extra = '') => `<label class="field ${extra}">${label}<input name="${n}" value="${esc(w[n] || '')}"></label>`;
-  const d = dialog(`<div class="dlg-head"><h2>${isNew ? 'Add wholesaler' : 'Edit ' + esc(w.business_name)}</h2></div>
-    <div class="dlg-body form-grid">
-      ${f('business_name', 'Business name *')}
-      ${isNew ? `<label class="field">Username *<input name="username" autocapitalize="none" placeholder="e.g. capetowndeli"></label>
-      <label class="field">Password<input name="password" placeholder="Leave blank to generate"></label>` : ''}
-      ${f('contact_name', 'Contact name')}${f('email', 'Email')}${f('phone', 'Phone')}${f('account_code', 'Account code')}
-      <label class="field full">Address<textarea name="address" rows="3">${esc(w.address || '')}</textarea></label>
-      ${isNew ? '' : `<label class="row"><input type="checkbox" name="active" ${w.active ? 'checked' : ''}> Active (untick to block sign-in)</label>`}
-    </div><div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>${isNew ? 'Create login' : 'Save'}</button></div>`);
+  const isNew = !w; w = w || { active: 1, location_check: 1, location_radius: '' };
+  const f = (n, label, extra = '', type = 'text', ph = '') => `<label class="field ${extra}">${label}<input name="${n}" type="${type}" placeholder="${esc(ph)}" value="${esc(w[n] ?? '')}"></label>`;
+  const d = dialog(`<div class="dlg-head"><h2>${isNew ? 'Add customer' : 'Edit ' + esc(w.business_name)}</h2></div>
+    <div class="dlg-body stack">
+      <div class="form-grid">
+        ${f('business_name', 'Business name *')}
+        ${isNew ? `<label class="field">Username *<input name="username" autocapitalize="none" placeholder="e.g. capetowndeli"></label>
+        <label class="field">Password<input name="password" placeholder="Leave blank to generate"></label>` : ''}
+        ${f('contact_name', 'Contact name')}${f('email', 'Email', '', 'email')}${f('phone', 'Phone', '', 'tel')}${f('account_code', 'Account code')}
+        ${f('website', 'Website', '', 'text', 'www.theirbusiness.com')}
+        <label class="field full">Address<textarea name="address" rows="2">${esc(w.address || '')}</textarea></label>
+        <label class="field full">About the business<textarea name="business_description" rows="2" placeholder="The customer can also fill this in when they first sign in">${esc(w.business_description || '')}</textarea></label>
+      </div>
+      <div class="card stack" style="background:var(--paper)"><h3 style="margin:0">Sign-in location</h3>
+        <p class="small muted" style="margin:0">After their password, the customer's phone or browser shares its location. It must be within this distance of one of their ZIP codes. Add every ZIP they trade from, separated by commas.</p>
+        <div class="form-grid">
+          ${f('zip_codes', 'ZIP code(s) *', '', 'text', 'e.g. 77002, 77057')}
+          ${f('location_radius', 'Allowed distance (miles)', '', 'number', String(COMPANY.default_location_radius || 50))}
+          ${OWNER ? `<label class="row full"><input type="checkbox" name="location_check" ${w.location_check ? 'checked' : ''}> Check location at sign-in (untick only for exceptions)</label>` : ''}
+        </div></div>
+      <div class="card stack" style="background:var(--paper)"><h3 style="margin:0">License &amp; resale certificate</h3>
+        <p class="small muted" style="margin:0">Upload the documents from <b>Customer file</b> after saving.</p>
+        <div class="form-grid">
+          ${f('license_number', 'Business license number')}${f('resale_cert_number', 'Resale certificate / seller\'s permit number')}
+          ${f('resale_cert_state', 'Issuing state', '', 'text', 'e.g. TX')}${f('resale_cert_expiry', 'Certificate expiry', '', 'date')}
+        </div></div>
+      ${!isNew && OWNER ? `<label class="row"><input type="checkbox" name="active" ${w.active ? 'checked' : ''}> Login active (untick to block sign-in)</label>` : ''}
+    </div><div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>${isNew ? 'Create login' : 'Save'}</button></div>`, { wide: true });
   $('[data-ok]', d).onclick = async () => {
     const v = (n) => $(`[name=${n}]`, d)?.value ?? '';
-    const body = { business_name: v('business_name'), contact_name: v('contact_name'), email: v('email'), phone: v('phone'), account_code: v('account_code'), address: v('address') };
+    const body = Object.fromEntries(['business_name', 'contact_name', 'email', 'phone', 'account_code', 'address', 'website', 'business_description', 'zip_codes', 'location_radius', 'license_number', 'resale_cert_number', 'resale_cert_state', 'resale_cert_expiry'].map((n) => [n, v(n)]));
+    if (OWNER) body.location_check = $('[name=location_check]', d).checked;
     try {
       if (isNew) { const r = await api('/api/admin/wholesalers', { method: 'POST', body: { ...body, username: v('username'), password: v('password') } }); d.close(); credentialsDialog(body, r.username, r.password); }
-      else { await api('/api/admin/wholesalers/' + w.id, { method: 'PUT', body: { ...body, active: $('[name=active]', d).checked } }); d.close(); toast('Saved'); }
-      showWholesalers();
+      else { if (OWNER) body.active = $('[name=active]', d).checked; await api('/api/admin/wholesalers/' + w.id, { method: 'PUT', body }); d.close(); toast('Saved'); }
+      refreshList();
     } catch (e) { fail(e); }
   };
 }
+
+// ======================= APPROVALS (owner) =======================
+async function showApprovals() {
+  const a = await refreshApprovalCount() || await api('/api/admin/approvals');
+  const pending = a.customers.filter((c) => c.verification_status === 'pending');
+  const waiting = a.customers.filter((c) => c.verification_status !== 'pending');
+  view.innerHTML = `
+    <h1>Approvals</h1>
+    <p class="muted" style="margin-top:0">Everything waiting for you: new customers, and documents or order history your team uploaded.</p>
+    <div class="card stack"><h2>Customers to approve (${pending.length})</h2>
+      ${pending.length ? `<div class="table-wrap"><table><thead><tr><th>Business</th><th>Added by</th><th>Submitted</th><th>Documents</th><th></th></tr></thead><tbody>
+        ${pending.map((c) => `<tr><td><b>${esc(c.business_name)}</b> <code class="small">${esc(c.username)}</code></td><td class="small">${esc(c.created_by_name || '')}</td><td class="small">${fmtDateTime(c.submitted_at)}</td><td class="small">${c.doc_kinds} of 2</td>
+          <td><button class="small primary" data-rev="${c.id}">Review</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None right now.</p>'}
+      ${waiting.length ? `<details><summary class="small">${waiting.length} customer${waiting.length > 1 ? 's haven’t' : ' hasn’t'} finished set-up yet</summary><ul class="flag-list small">${waiting.map((c) => `<li>${esc(c.business_name)}${c.created_by_name ? ' · added by ' + esc(c.created_by_name) : ''} · ${c.doc_kinds} of 2 documents <button class="small" data-rev="${c.id}">Open</button></li>`).join('')}</ul></details>` : ''}
+    </div>
+    <div class="card stack"><h2>Documents uploaded by staff (${a.documents.length})</h2>
+      ${a.documents.length ? `<div class="table-wrap"><table><thead><tr><th>Customer</th><th>Document</th><th>Uploaded by</th><th></th></tr></thead><tbody>
+        ${a.documents.map((d) => `<tr><td>${esc(d.business_name)}</td><td><a href="/api/admin/documents/${d.id}" target="_blank" rel="noopener">${esc(DOC_NAMES[d.kind])}: ${esc(d.filename)}</a></td><td class="small">${esc(d.by_name || '')}<br>${fmtDateTime(d.uploaded_at)}</td>
+          <td style="white-space:nowrap"><button class="small primary" data-doc="${d.id}" data-dv="approve">Approve</button> <button class="small danger" data-doc="${d.id}" data-dv="reject">Reject</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None right now.</p>'}
+    </div>
+    <div class="card stack"><h2>Order history uploaded by staff (${a.history.length})</h2>
+      ${a.history.length ? `<div class="table-wrap"><table><thead><tr><th>Customer</th><th>Order</th><th class="num">Lines</th><th class="num">Cases</th><th>Uploaded by</th><th></th></tr></thead><tbody>
+        ${a.history.map((h) => `<tr><td>${esc(h.business_name)}</td><td>${esc(h.label)} <span class="small muted">${fmtDate(h.order_date)}</span></td><td class="num">${int(h.lines)}</td><td class="num">${int(h.cases)}</td><td class="small">${esc(h.by_name || '')}</td>
+          <td style="white-space:nowrap"><button class="small primary" data-hv="approve" data-id="${h.id}">Approve</button> <button class="small danger" data-hv="reject" data-id="${h.id}">Reject</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">None right now.</p>'}
+    </div>`;
+  view.onclick = async (e) => {
+    const r = e.target.closest('button[data-rev]');
+    if (r) return reviewDialog(a.customers.find((c) => c.id === Number(r.dataset.rev)));
+    const dv = e.target.closest('button[data-dv]');
+    if (dv) { try { await api(`/api/admin/documents/${dv.dataset.doc}/review`, { method: 'POST', body: { decision: dv.dataset.dv } }); toast('Done'); showApprovals(); } catch (err) { fail(err); } return; }
+    const hv = e.target.closest('button[data-hv]');
+    if (hv) { try { await api(`/api/admin/history/${hv.dataset.id}/review`, { method: 'POST', body: { decision: hv.dataset.hv } }); toast('Done'); showApprovals(); } catch (err) { fail(err); } }
+  };
+}
+
+// ======================= TEAM (owner) =======================
+async function showTeam() {
+  const list = await api('/api/admin/staff');
+  view.onclick = null;
+  view.innerHTML = `
+    <div class="row" style="margin-bottom:1rem"><h1 style="margin:0">Team</h1><span class="spacer"></span><button class="primary" id="add-staff">Add team member</button></div>
+    <p class="muted" style="margin-top:0">Team members get their own login to the back office. They can add customers, upload customer documents and order history, add items and import product lists, and work on the consolidated order and receiving. New customers and uploads they add wait for your approval. They can't approve customers, change prices, settings or terms, confirm final orders or issue invoices.</p>
+    <div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Email / phone</th><th>Status</th><th></th></tr></thead><tbody>
+    ${list.map((u) => `<tr data-id="${u.id}"><td><b>${esc(u.contact_name)}</b></td><td><code>${esc(u.username)}</code></td><td class="small">${esc(u.email || '')}<br>${esc(u.phone || '')}</td>
+      <td>${u.active ? '<span class="badge good">Active</span>' : '<span class="badge bad">Disabled</span>'}</td>
+      <td style="white-space:nowrap"><button class="small" data-a="toggle">${u.active ? 'Disable' : 'Enable'}</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted" style="padding:1.5rem">No team members yet.</td></tr>'}
+    </tbody></table></div>`;
+  $('#add-staff').onclick = () => {
+    const d = dialog(`<div class="dlg-head"><h2>Add team member</h2></div><div class="dlg-body form-grid">
+      <label class="field">Name *<input name="contact_name"></label><label class="field">Username *<input name="username" autocapitalize="none"></label>
+      <label class="field">Email<input name="email" type="email"></label><label class="field">Phone<input name="phone" type="tel"></label>
+      <label class="field">Password<input name="password" placeholder="Leave blank to generate"></label></div>
+      <div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>Create login</button></div>`);
+    $('[data-ok]', d).onclick = async () => {
+      const v = (n) => $(`[name=${n}]`, d).value;
+      try { const r = await api('/api/admin/staff', { method: 'POST', body: { contact_name: v('contact_name'), username: v('username'), email: v('email'), phone: v('phone'), password: v('password') } }); d.close(); staffCredentials(v('contact_name'), r.username, r.password); showTeam(); } catch (e) { fail(e); }
+    };
+  };
+  view.querySelector('tbody').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-a]'); if (!b) return;
+    const u = list.find((x) => x.id === Number(b.closest('tr').dataset.id));
+    try {
+      if (b.dataset.a === 'toggle') { await api('/api/admin/staff/' + u.id, { method: 'PUT', body: { ...u, active: !u.active } }); showTeam(); }
+      if (b.dataset.a === 'pw') { const c = prompt(`New password for ${u.contact_name}. Leave blank to generate one.`, ''); if (c === null) return; const r = await api(`/api/admin/staff/${u.id}/password`, { method: 'POST', body: { password: c } }); staffCredentials(u.contact_name, u.username, r.password); }
+    } catch (err) { fail(err); }
+  });
+}
+function staffCredentials(name, username, password) {
+  const msg = `Hi ${name},\n\nYour staff login for the ${COMPANY.name} pre-order back office:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nPlease change your password after you first sign in.`;
+  const d = dialog(`<div class="dlg-head"><h2>Login details for ${esc(name)}</h2></div><div class="dlg-body stack"><div class="notice">This password is shown only once. Copy it now.</div><div class="copybox">${esc(msg)}</div></div>
+    <div class="dlg-foot"><button id="copy">Copy message</button><button class="primary" data-close>Done</button></div>`);
+  $('#copy', d).onclick = () => navigator.clipboard.writeText(msg).then(() => toast('Copied')).catch(() => toast('Select the text and copy it', true));
+}
+
+// add a single product to a round
+function addItemDialog(roundId) {
+  const d = dialog(`<div class="dlg-head"><h2>Add item to the list</h2></div><div class="dlg-body form-grid">
+    <label class="field">Item number *<input name="sku"></label><label class="field">Item name *<input name="name"></label>
+    <label class="field">Units per case<input name="pack" inputmode="numeric" placeholder="e.g. 12"></label><label class="field">Unit of measure<input name="uom" placeholder="e.g. CASE OF 12 x 450g"></label>
+    <label class="field">Price per case<input name="price" type="number" step="0.01" min="0"></label>
+    <label class="field">Note for customers (optional)<input name="note" placeholder="e.g. May not be in final loading"></label></div>
+    <div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>Add item</button></div>`);
+  $('[data-ok]', d).onclick = async () => {
+    const body = Object.fromEntries(['sku', 'name', 'pack', 'uom', 'price', 'note'].map((n) => [n, $(`[name=${n}]`, d).value]));
+    try { await api(`/api/admin/rounds/${roundId}/items`, { method: 'POST', body }); d.close(); toast(`Added ${body.name}`); showRounds(); } catch (e) { fail(e); }
+  };
+}
+
 function credentialsDialog(w, username, password) {
-  const msg = `Hi ${w.contact_name || w.business_name},\n\nYour pre-order portal login for ${COMPANY.name}:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nWhen you first sign in, please add your website and a short description of your business, and upload your business license and resale certificate. Once we've approved them you can fill in your order online, sign your purchase order, and see your final order, best-before dates and invoice there. Please change your password after you first sign in.`;
+  const msg = `Hi ${w.contact_name || w.business_name},\n\nYour pre-order portal login for ${COMPANY.name}:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nWhen you first sign in, your phone or browser will ask to share your location (please allow it). You'll then confirm your business details, tell us about any other businesses you're involved in and sign our portal terms. Once we've approved your account you can fill in your order online, sign your purchase order, and see your final order, best-before dates and invoice there. Please change your password after you first sign in.`;
   const d = dialog(`<div class="dlg-head"><h2>Login details for ${esc(w.business_name)}</h2></div>
     <div class="dlg-body stack"><div class="notice">This password is shown only once. Copy it now — you can always reset it later.</div>
     <div class="copybox" id="cb">${esc(msg)}</div></div>
@@ -544,6 +702,16 @@ async function showSettings() {
         <p class="small muted">Wholesalers accept these when they sign. Each signed PO keeps a copy of the terms as they were at signing. <code>{company}</code> and <code>{payment_days}</code> are filled in automatically. Have these reviewed by your lawyer before use.</p>
         <textarea name="terms" rows="18" style="font-size:.88rem">${esc(s.terms)}</textarea>
       </div>
+      <div class="card"><h2>Portal access terms</h2>
+        <p class="small muted">Every customer signs these (typed name) before they can use the portal. If you change them, customers are asked to sign again at their next visit. <code>{company}</code> is filled in automatically. Have these reviewed by your lawyer before use.</p>
+        <textarea name="portal_terms" rows="16" style="font-size:.88rem">${esc(s.portal_terms)}</textarea>
+      </div>
+      <div class="card"><h2>Competitors &amp; sign-in area</h2><div class="form-grid">
+        <label class="field full">Competitor businesses (one per line: name or website)
+          <textarea name="competitors" rows="5" placeholder="e.g. Example Imports LLC&#10;exampleimports.com">${esc(s.competitors)}</textarea>
+          <span class="small muted">A customer whose business or affiliated businesses match one of these, or another customer, is flagged when you review them.</span></label>
+        ${f('default_location_radius', 'Default sign-in distance from the customer\'s ZIP (miles)', 'number')}
+      </div></div>
       <div class="card"><h2>Portal message</h2><p class="small muted">Shown at the top of every wholesaler's home page (optional).</p><textarea name="portal_notice" rows="2">${esc(s.portal_notice)}</textarea></div>
       <div><button class="primary">Save settings</button></div>
     </form>`;

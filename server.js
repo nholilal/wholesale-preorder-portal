@@ -3,7 +3,8 @@ const path = require('path');
 const crypto = require('crypto');
 const express = require('express');
 const ExcelJS = require('exceljs');
-const { db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems } = require('./db');
+const zipcodes = require('zipcodes');
+const { portalTermsText, portalTermsVersion, db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems } = require('./db');
 const mail = require('./mail');
 
 seed();
@@ -39,10 +40,15 @@ function setSessionCookie(res, token, maxAgeSec) {
 app.use((req, res, next) => {
   const token = parseCookies(req)[COOKIE];
   if (token) {
-    const row = db.prepare('SELECT s.expires, u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?').get(token);
-    if (row && row.expires > Date.now() && row.active) { delete row.pw_hash; req.user = row; req.token = token; }
+    const row = db.prepare('SELECT s.expires, s.location_ok, u.* FROM sessions s JOIN users u ON u.id = s.user_id WHERE s.token = ?').get(token);
+    if (row && row.expires > Date.now() && row.active) { delete row.pw_hash; req.user = row; req.token = token; req.locationPending = !row.location_ok; }
   }
   next();
+});
+// a customer who has typed the right password but not yet passed the location check can do nothing else
+app.use('/api', (req, res, next) => {
+  if (!req.locationPending || ['/me', '/login/location', '/logout'].includes(req.path)) return next();
+  res.status(401).json({ error: 'Please confirm your location to continue', location_required: true });
 });
 
 // basic CSRF guard: state-changing API calls must be same-origin JSON / fetch
@@ -54,11 +60,23 @@ app.use('/api', (req, res, next) => {
 });
 
 const requireUser = (req, res, next) => (req.user ? next() : res.status(401).json({ error: 'Please sign in' }));
-const requireAdmin = (req, res, next) => (req.user && req.user.role === 'admin' ? next() : res.status(403).json({ error: 'Admins only' }));
+// owner = 'admin' role (full control). staff = their team: customers, uploads and products; owner approves.
+const isOwner = (req) => req.user && req.user.role === 'admin';
+const isTeam = (req) => req.user && (req.user.role === 'admin' || req.user.role === 'staff');
+const requireAdmin = (req, res, next) => (isTeam(req) ? next() : res.status(403).json({ error: 'Team members only' }));
+const requireOwner = (req, res, next) => (isOwner(req) ? next() : res.status(403).json({ error: 'Only the owner can do this' }));
 // wholesalers can only see and place orders once we've checked their business documents
+function onboardingNeeds(u) {
+  if (u.role !== 'wholesaler') return [];
+  const needs = [];
+  if (!u.affiliates_declared_at || !u.website || !u.business_description) needs.push('details');
+  if (u.terms_version !== portalTermsVersion()) needs.push('terms');
+  if (u.verification_status !== 'approved') needs.push('approval');
+  return needs;
+}
 app.use('/api/my/rounds', (req, res, next) => {
-  if (req.user && req.user.role === 'wholesaler' && req.user.verification_status !== 'approved') {
-    return res.status(403).json({ error: 'Your business details need to be approved before you can order.', verification: req.user.verification_status });
+  if (req.user && req.user.role === 'wholesaler' && onboardingNeeds(req.user).length) {
+    return res.status(403).json({ error: 'Please finish setting up your account before ordering.', needs: onboardingNeeds(req.user) });
   }
   next();
 });
@@ -78,10 +96,52 @@ app.post('/api/login', wrap((req, res) => {
   }
   attempts.delete(ip);
   const token = crypto.randomBytes(32).toString('hex');
-  db.prepare('INSERT INTO sessions (token, user_id, expires) VALUES (?, ?, ?)').run(token, u.id, Date.now() + SESSION_DAYS * 864e5);
+  const needLoc = u.role === 'wholesaler' && u.location_check ? 1 : 0;
+  db.prepare('INSERT INTO sessions (token, user_id, expires, location_ok) VALUES (?, ?, ?, ?)').run(token, u.id, Date.now() + SESSION_DAYS * 864e5, needLoc ? 0 : 1);
   db.prepare('DELETE FROM sessions WHERE expires < ?').run(Date.now());
   setSessionCookie(res, token, SESSION_DAYS * 86400);
-  res.json({ role: u.role });
+  res.json({ role: u.role, location_required: !!needLoc });
+}));
+
+// ---------------- location check (customers, after the password) ----------------
+const parseZips = (v) => [...new Set(String(v || '').split(/[\s,;]+/).map((z) => z.trim().slice(0, 5)).filter((z) => /^\d{5}$/.test(z)))];
+function zipInfo(z) { const r = zipcodes.lookup(z); return r && r.latitude ? r : null; }
+function milesBetween(a, b) {
+  const R = 3958.8, rad = (d) => (d * Math.PI) / 180;
+  const dLat = rad(b.lat - a.lat), dLng = rad(b.lng - a.lng);
+  const h = Math.sin(dLat / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(dLng / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+app.post('/api/login/location', wrap((req, res) => {
+  if (!req.user) throw new HttpError(401, 'Please sign in');
+  if (!req.locationPending) return res.json({ ok: true });
+  const b = req.body || {};
+  const u = req.user;
+  const record = (ok, extra) => db.prepare(`INSERT INTO login_checks (user_id, ok, distance_mi, accuracy_m, lat, lng, nearest, reason, ip)
+    VALUES (@user_id, @ok, @distance_mi, @accuracy_m, @lat, @lng, @nearest, @reason, @ip)`).run({ user_id: u.id, ok: ok ? 1 : 0, distance_mi: null, accuracy_m: null, lat: null, lng: null, nearest: null, reason: null, ip: req.ip, ...extra });
+  const refuse = (reason, msg, extra = {}) => {
+    record(false, { reason, ...extra });
+    db.prepare('DELETE FROM sessions WHERE token = ?').run(req.token);
+    setSessionCookie(res, '', 0);
+    log(`Sign-in blocked for ${u.business_name || u.username}: ${reason}`, { user_id: u.id });
+    throw new HttpError(403, msg);
+  };
+  if (b.error) refuse(`location not shared (${String(b.error).slice(0, 40)})`, 'We need your location to confirm it’s you. Please allow location access for this site and sign in again.');
+  const lat = Number(b.lat), lng = Number(b.lng), acc = Math.max(0, Number(b.accuracy) || 0);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) refuse('no valid location received', 'We couldn’t read your location. Please try again.');
+  const areas = parseZips(u.zip_codes).map((z) => ({ z, info: zipInfo(z) })).filter((a) => a.info);
+  const where = { lat: Math.round(lat * 100) / 100, lng: Math.round(lng * 100) / 100, accuracy_m: Math.round(acc) };
+  if (!areas.length) refuse('no approved area set for this customer', 'Your sign-in area hasn’t been set up yet. Please contact us.', where);
+  let best = null;
+  for (const a of areas) { const d = milesBetween({ lat, lng }, { lat: a.info.latitude, lng: a.info.longitude }); if (!best || d < best.d) best = { d, a }; }
+  const radius = Math.max(1, Number(u.location_radius) || 50);
+  const slack = Math.min(acc / 1609.34, 25); // allow for a fuzzy reading, up to 25 miles
+  const nearest = `${best.a.z} ${best.a.info.city}, ${best.a.info.state}`;
+  const extra = { ...where, distance_mi: Math.round(best.d * 10) / 10, nearest };
+  if (best.d - slack > radius) refuse(`${Math.round(best.d)} miles from ${nearest} (allowed ${radius})`, 'This sign-in is outside the area we have for your business, so we can’t let you in. If you’ve moved or are travelling, please contact us.', extra);
+  record(true, extra);
+  db.prepare('UPDATE sessions SET location_ok = 1 WHERE token = ?').run(req.token);
+  res.json({ ok: true, role: u.role });
 }));
 
 app.post('/api/logout', (req, res) => {
@@ -92,7 +152,8 @@ app.post('/api/logout', (req, res) => {
 
 app.get('/api/me', requireUser, (req, res) => {
   const s = getSettings();
-  res.json({ user: req.user, company: publicCompany(s) });
+  const u = { ...req.user }; delete u.affiliates;
+  res.json({ user: u, company: publicCompany(s), location_required: !!req.locationPending, needs: onboardingNeeds(req.user) });
 });
 
 app.post('/api/me/password', requireUser, wrap((req, res) => {
@@ -183,7 +244,7 @@ function reasonFor(l) {
 }
 
 function canSeeOrder(req, orderId) {
-  if (req.user.role === 'admin') return true;
+  if (isTeam(req)) return true;
   const o = db.prepare('SELECT user_id FROM orders WHERE id = ?').get(orderId);
   return o && o.user_id === req.user.id;
 }
@@ -204,37 +265,119 @@ function normalizeWebsite(v) {
   try { const u = new URL(t); if (!u.hostname.includes('.') || !['http:', 'https:'].includes(u.protocol)) return null; return u.href.replace(/\/$/, ''); } catch { return null; }
 }
 function docsFor(userId) {
-  return db.prepare('SELECT id, kind, filename, mime, size, uploaded_at FROM documents WHERE user_id = ? ORDER BY uploaded_at DESC, id DESC').all(userId);
+  return db.prepare(`SELECT d.id, d.kind, d.filename, d.mime, d.size, d.uploaded_at, d.status, d.review_note, u.contact_name AS by_name
+    FROM documents d LEFT JOIN users u ON u.id = d.uploaded_by WHERE d.user_id = ? ORDER BY d.uploaded_at DESC, d.id DESC`).all(userId);
 }
 function profileOf(userId) {
-  const u = db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, website, business_description, license_number,
-    resale_cert_number, resale_cert_state, resale_cert_expiry, verification_status, verification_note, submitted_at, reviewed_at
-    FROM users WHERE id = ?`).get(userId);
+  const u = db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, account_code, website, business_description, license_number,
+    resale_cert_number, resale_cert_state, resale_cert_expiry, verification_status, verification_note, submitted_at, reviewed_at,
+    zip_codes, location_radius, location_check, affiliates, affiliates_none, affiliates_declared_at, terms_version, terms_accepted_at, terms_name, terms_ip, created_by, active
+    FROM users WHERE id = ? AND role = 'wholesaler'`).get(userId);
   if (!u) throw new HttpError(404, 'Wholesaler not found');
+  u.affiliates = (() => { try { return JSON.parse(u.affiliates || '[]'); } catch { return []; } })();
+  u.terms_current = u.terms_version === portalTermsVersion();
+  u.areas = parseZips(u.zip_codes).map((z) => { const i = zipInfo(z); return { zip: z, place: i ? `${i.city}, ${i.state}` : 'unknown ZIP' }; });
+  u.created_by_name = u.created_by ? (db.prepare('SELECT contact_name, username FROM users WHERE id = ?').get(u.created_by) || {}).contact_name : null;
   const docs = docsFor(userId);
   const latest = {};
-  for (const d of docs) if (!latest[d.kind]) latest[d.kind] = d;
-  return { ...u, documents: latest, document_history: docs };
+  for (const d of docs) if (d.status !== 'rejected' && !latest[d.kind]) latest[d.kind] = d;
+  const checks = db.prepare('SELECT at, ok, distance_mi, accuracy_m, nearest, reason FROM login_checks WHERE user_id = ? ORDER BY id DESC LIMIT 8').all(userId);
+  return { ...u, documents: latest, document_history: docs, login_checks: checks, flags: competitorFlags(u) };
+}
+
+// Warn the owner when a customer's affiliated businesses look like a competitor or another customer.
+const normName = (t) => String(t || '').toLowerCase().replace(/https?:\/\/(www\.)?/, '').replace(/[^a-z0-9 ]/g, ' ').replace(/\b(inc|llc|ltd|co|corp|company|the|and|store|stores|foods?|shop|market|trading|imports?|international|group)\b/g, ' ').replace(/\s+/g, ' ').trim();
+const domainOf = (w) => { try { return new URL(/^https?:/i.test(w) ? w : 'https://' + w).hostname.replace(/^www\./, ''); } catch { return ''; } };
+function namesMatch(a, b) {
+  const x = normName(a), y = normName(b);
+  if (x.length < 3 || y.length < 3) return false;
+  return x === y || (x.length >= 5 && y.includes(x)) || (y.length >= 5 && x.includes(y));
+}
+function competitorFlags(u) {
+  const flags = [];
+  const competitors = String(getSettings().competitors || '').split('\n').map((t) => t.trim()).filter(Boolean);
+  const mine = [{ name: u.business_name, website: u.website, own: true }, ...(u.affiliates || [])];
+  for (const a of mine) {
+    for (const c of competitors) {
+      if (namesMatch(a.name, c) || (a.website && domainOf(a.website) && domainOf(a.website) === domainOf(c))) flags.push(`${a.own ? 'Business' : 'Affiliated business'} "${a.name}" matches competitor "${c}"`);
+    }
+  }
+  const others = db.prepare("SELECT id, business_name, website, affiliates FROM users WHERE role = 'wholesaler' AND id != ?").all(u.id);
+  for (const o of others) {
+    let oa = []; try { oa = JSON.parse(o.affiliates || '[]'); } catch {}
+    const theirs = [{ name: o.business_name, website: o.website }, ...oa];
+    for (const a of mine) for (const t of theirs) {
+      if (namesMatch(a.name, t.name) || (a.website && t.website && domainOf(a.website) === domainOf(t.website))) {
+        flags.push(`"${a.name}" is linked to another customer, ${o.business_name}`); break;
+      }
+    }
+  }
+  return [...new Set(flags)];
 }
 const PROFILE_FIELDS = ['business_name', 'contact_name', 'email', 'phone', 'address', 'business_description', 'license_number', 'resale_cert_number', 'resale_cert_state', 'resale_cert_expiry'];
 
-app.get('/api/my/profile', requireUser, (req, res) => res.json(profileOf(req.user.id)));
+// What the customer sees and fills in: their details, affiliated businesses, and the portal terms.
+// Documents are uploaded by our team, not by the customer.
+app.get('/api/my/profile', requireUser, (req, res) => {
+  const p = profileOf(req.user.id);
+  for (const k of Object.keys(p.documents)) p.documents[k] = { kind: k, status: p.documents[k].status };
+  delete p.document_history; delete p.login_checks; delete p.flags;
+  res.json({ ...p, needs: onboardingNeeds(req.user), terms: { text: portalTermsText(), version: portalTermsVersion(), current: req.user.terms_version === portalTermsVersion() } });
+});
 
-app.put('/api/my/profile', requireUser, wrap((req, res) => {
-  if (req.user.role !== 'wholesaler') throw new HttpError(400, 'Only wholesalers have a business profile');
-  if (req.user.verification_status === 'approved') throw new HttpError(400, 'Your business is already approved. Contact us to change these details.');
+const REL = ['owner', 'partner', 'director', 'employee', 'family', 'investor', 'other'];
+function cleanAffiliates(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, 20).map((a) => ({
+    name: String(a.name || '').trim().slice(0, 120), website: String(a.website || '').trim().slice(0, 200),
+    location: String(a.location || '').trim().slice(0, 120), relationship: REL.includes(a.relationship) ? a.relationship : 'other',
+    business_type: String(a.business_type || '').trim().slice(0, 120),
+  })).filter((a) => a.name);
+}
+
+app.post('/api/my/onboarding', requireUser, wrap((req, res) => {
+  const u = req.user;
+  if (u.role !== 'wholesaler') throw new HttpError(400, 'Only customers complete this');
   const b = req.body || {};
-  const website = b.website ? normalizeWebsite(b.website) : null;
-  if (b.website && !website) throw new HttpError(400, 'Please enter a valid website address, e.g. www.yourbusiness.com');
-  const vals = PROFILE_FIELDS.map((f) => (f in b ? strOrNull(b[f]) : req.user[f] ?? null));
-  if (!vals[0]) throw new HttpError(400, 'Business name is required');
-  db.prepare(`UPDATE users SET ${PROFILE_FIELDS.map((f) => f + ' = ?').join(', ')}, website = ? WHERE id = ?`).run(...vals, website, req.user.id);
-  res.json(profileOf(req.user.id));
+  const termsOnly = !!b.terms_only && u.affiliates_declared_at;
+  if (!termsOnly && u.verification_status !== 'approved') {
+    const website = normalizeWebsite(b.website);
+    if (!website) throw new HttpError(400, 'Please enter your website, e.g. www.yourbusiness.com');
+    const desc = String(b.business_description || '').trim();
+    if (desc.length < 20) throw new HttpError(400, 'Please describe your business in a sentence or two (at least 20 characters).');
+    const aff = cleanAffiliates(b.affiliates);
+    if (!aff.length && !b.affiliates_none) throw new HttpError(400, 'Please list your other businesses, or tick that you have none.');
+    if (aff.length && b.affiliates_none) throw new HttpError(400, 'You listed other businesses but also ticked "none". Please choose one.');
+    db.prepare(`UPDATE users SET website = ?, business_description = ?, contact_name = COALESCE(?, contact_name), email = COALESCE(?, email),
+      phone = COALESCE(?, phone), address = COALESCE(?, address), affiliates = ?, affiliates_none = ?, affiliates_declared_at = datetime('now') WHERE id = ?`)
+      .run(website, desc.slice(0, 1000), strOrNull(b.contact_name), strOrNull(b.email), strOrNull(b.phone), strOrNull(b.address),
+        JSON.stringify(aff), aff.length ? 0 : 1, u.id);
+  } else if (!termsOnly && u.verification_status === 'approved' && !u.affiliates_declared_at) {
+    const aff = cleanAffiliates(b.affiliates);
+    if (!aff.length && !b.affiliates_none) throw new HttpError(400, 'Please list your other businesses, or tick that you have none.');
+    db.prepare("UPDATE users SET affiliates = ?, affiliates_none = ?, affiliates_declared_at = datetime('now') WHERE id = ?").run(JSON.stringify(aff), aff.length ? 0 : 1, u.id);
+  }
+  const t = b.terms || {};
+  if (!t.accept) throw new HttpError(400, 'Please tick that you accept the portal terms.');
+  const name = String(t.name || '').trim();
+  if (name.length < 3 || !name.includes(' ')) throw new HttpError(400, 'Please type your full name to sign the terms.');
+  if (t.version !== portalTermsVersion()) throw new HttpError(409, 'The terms have just been updated. Please reload the page and read them again.');
+  db.prepare("UPDATE users SET terms_version = ?, terms_accepted_at = datetime('now'), terms_name = ?, terms_ip = ? WHERE id = ?").run(t.version, name.slice(0, 120), req.ip, u.id);
+  if (u.verification_status === 'not_submitted' || u.verification_status === 'rejected') {
+    db.prepare("UPDATE users SET verification_status = 'pending', submitted_at = datetime('now') WHERE id = ?").run(u.id);
+  }
+  log(`${u.business_name || u.username} ${termsOnly ? 'accepted updated portal terms' : 'completed their account details and signed the portal terms'} (${name})`, { user_id: u.id });
+  const fresh = db.prepare('SELECT * FROM users WHERE id = ?').get(u.id);
+  res.json({ ok: true, needs: onboardingNeeds(fresh) });
 }));
 
-app.post('/api/my/documents', requireUser, express.raw({ type: '*/*', limit: '11mb' }), wrap((req, res) => {
-  if (req.user.role !== 'wholesaler') throw new HttpError(400, 'Only wholesalers upload documents');
-  if (req.user.verification_status === 'approved') throw new HttpError(400, 'Your business is already approved. Email us an updated document instead.');
+// admin review
+app.get('/api/admin/wholesalers/:id/profile', requireAdmin, wrap((req, res) => res.json(profileOf(req.params.id))));
+
+// our team uploads the customer's documents; staff uploads wait for the owner
+app.post('/api/admin/wholesalers/:id/documents', requireAdmin, express.raw({ type: '*/*', limit: '11mb' }), wrap((req, res) => {
+  const w = db.prepare("SELECT id, business_name FROM users WHERE id = ? AND role = 'wholesaler'").get(req.params.id);
+  if (!w) throw new HttpError(404, 'Wholesaler not found');
   const kind = String(req.query.kind || '');
   if (!DOC_KINDS[kind]) throw new HttpError(400, 'Unknown document type');
   const buf = req.body;
@@ -243,47 +386,26 @@ app.post('/api/my/documents', requireUser, express.raw({ type: '*/*', limit: '11
   const mime = sniffMime(buf);
   if (!mime) throw new HttpError(400, 'Please upload a PDF, JPG or PNG file.');
   const filename = String(req.query.filename || 'document').replace(/[^\w .()-]/g, '').slice(0, 120) || 'document';
-  db.prepare('INSERT INTO documents (user_id, kind, filename, mime, size, data) VALUES (?, ?, ?, ?, ?, ?)').run(req.user.id, kind, filename, mime, buf.length, buf);
-  log(`${DOC_KINDS[kind]} uploaded by ${req.user.business_name || req.user.username}`, { user_id: req.user.id });
-  res.json(profileOf(req.user.id));
+  const status = isOwner(req) ? 'approved' : 'pending';
+  db.prepare('INSERT INTO documents (user_id, kind, filename, mime, size, data, status, uploaded_by) VALUES (?, ?, ?, ?, ?, ?, ?, ?)').run(w.id, kind, filename, mime, buf.length, buf, status, req.user.id);
+  log(`${DOC_KINDS[kind]} uploaded for ${w.business_name} by ${req.user.contact_name || req.user.username}${status === 'pending' ? ' (waiting for owner approval)' : ''}`, { user_id: w.id });
+  res.json(profileOf(w.id));
 }));
-
-function sendDoc(res, d) {
-  res.setHeader('Content-Type', d.mime);
-  res.setHeader('X-Content-Type-Options', 'nosniff');
-  res.setHeader('Content-Disposition', `inline; filename="${d.filename.replace(/"/g, '')}"`);
-  res.setHeader('Cache-Control', 'private, no-store');
-  res.end(d.data);
-}
-app.get('/api/my/documents/:id', requireUser, wrap((req, res) => {
-  const d = db.prepare('SELECT * FROM documents WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+app.post('/api/admin/documents/:id/review', requireOwner, wrap((req, res) => {
+  const decision = { approve: 'approved', reject: 'rejected' }[(req.body || {}).decision];
+  if (!decision) throw new HttpError(400, 'Choose approve or reject');
+  const d = db.prepare('SELECT user_id, kind FROM documents WHERE id = ?').get(req.params.id);
   if (!d) throw new HttpError(404, 'Document not found');
-  sendDoc(res, d);
+  db.prepare('UPDATE documents SET status = ?, review_note = ? WHERE id = ?').run(decision, strOrNull((req.body || {}).note), req.params.id);
+  log(`${DOC_KINDS[d.kind]} ${decision}`, { user_id: d.user_id });
+  res.json(profileOf(d.user_id));
 }));
-
-app.post('/api/my/verification/submit', requireUser, wrap((req, res) => {
-  if (req.user.role !== 'wholesaler') throw new HttpError(400, 'Only wholesalers submit verification');
-  if (req.user.verification_status === 'approved') return res.json(profileOf(req.user.id));
-  const p = profileOf(req.user.id);
-  const missing = [];
-  if (!p.website) missing.push('your website');
-  if (!p.business_description || p.business_description.length < 20) missing.push('a short description of your business (at least 20 characters)');
-  if (!p.documents.business_license) missing.push('your business license');
-  if (!p.documents.resale_certificate) missing.push('your resale certificate');
-  if (missing.length) throw new HttpError(400, 'Please add ' + missing.join(', ') + '.');
-  db.prepare("UPDATE users SET verification_status = 'pending', submitted_at = datetime('now'), verification_note = NULL WHERE id = ?").run(req.user.id);
-  log(`Business documents submitted for review: ${p.business_name}`, { user_id: req.user.id });
-  res.json(profileOf(req.user.id));
-}));
-
-// admin review
-app.get('/api/admin/wholesalers/:id/profile', requireAdmin, wrap((req, res) => res.json(profileOf(req.params.id))));
 app.get('/api/admin/documents/:id', requireAdmin, wrap((req, res) => {
   const d = db.prepare('SELECT * FROM documents WHERE id = ?').get(req.params.id);
   if (!d) throw new HttpError(404, 'Document not found');
   sendDoc(res, d);
 }));
-app.post('/api/admin/wholesalers/:id/verify', requireAdmin, wrap((req, res) => {
+app.post('/api/admin/wholesalers/:id/verify', requireOwner, wrap((req, res) => {
   const b = req.body || {};
   const decision = { approve: 'approved', reject: 'rejected', reopen: 'not_submitted' }[b.decision];
   if (!decision) throw new HttpError(400, 'Choose approve or reject');
@@ -291,6 +413,7 @@ app.post('/api/admin/wholesalers/:id/verify', requireAdmin, wrap((req, res) => {
   const r = db.prepare(`UPDATE users SET verification_status = ?, verification_note = ?, reviewed_at = datetime('now') WHERE id = ? AND role = 'wholesaler'`)
     .run(decision, strOrNull(b.note), req.params.id);
   if (!r.changes) throw new HttpError(404, 'Wholesaler not found');
+  if (decision === 'approved') db.prepare("UPDATE documents SET status = 'approved' WHERE user_id = ? AND status = 'pending'").run(req.params.id);
   const w = db.prepare('SELECT business_name FROM users WHERE id = ?').get(req.params.id);
   log(`Business verification ${decision === 'not_submitted' ? 'reopened' : decision}: ${w.business_name}${b.note ? ' — ' + b.note : ''}`, { user_id: Number(req.params.id) });
   res.json(profileOf(req.params.id));
@@ -307,7 +430,7 @@ function historyFor(userId, excludeRoundId = null) {
     const qty = {}; for (const l of pl.all(o.id)) if (l.q > 0) qty[l.sku] = l.q;
     out.push({ source: 'portal', id: o.id, date: o.d, label: o.name, qty });
   }
-  const up = db.prepare('SELECT id, order_date, label FROM history_orders WHERE user_id = ?').all(userId);
+  const up = db.prepare("SELECT id, order_date, label FROM history_orders WHERE user_id = ? AND status = 'approved'").all(userId);
   const hl = db.prepare('SELECT sku, qty FROM history_lines WHERE history_id = ?');
   for (const h of up) {
     const qty = {}; for (const l of hl.all(h.id)) if (l.qty > 0) qty[l.sku] = (qty[l.sku] || 0) + l.qty;
@@ -350,8 +473,21 @@ function suggestionsFrom(history) {
 }
 
 app.get('/api/admin/wholesalers/:id/history', requireAdmin, wrap((req, res) => {
-  const h = historyFor(Number(req.params.id));
-  res.json(h.map((o) => ({ source: o.source, id: o.id, date: o.date, label: o.label, lines: Object.keys(o.qty).length, cases: Object.values(o.qty).reduce((a, b) => a + b, 0) })));
+  const h = historyFor(Number(req.params.id)).map((o) => ({ source: o.source, id: o.id, date: o.date, label: o.label, status: 'approved', lines: Object.keys(o.qty).length, cases: Object.values(o.qty).reduce((a, b) => a + b, 0) }));
+  const other = db.prepare(`SELECT h.id, h.order_date AS date, h.label, h.status, u.contact_name AS by_name,
+      (SELECT COUNT(*) FROM history_lines WHERE history_id = h.id) AS lines, (SELECT COALESCE(SUM(qty),0) FROM history_lines WHERE history_id = h.id) AS cases
+    FROM history_orders h LEFT JOIN users u ON u.id = h.uploaded_by WHERE h.user_id = ? AND h.status != 'approved' ORDER BY h.order_date DESC`).all(req.params.id)
+    .map((o) => ({ ...o, source: 'upload' }));
+  res.json([...other, ...h]);
+}));
+app.post('/api/admin/history/:id/review', requireOwner, wrap((req, res) => {
+  const decision = { approve: 'approved', reject: 'rejected' }[(req.body || {}).decision];
+  if (!decision) throw new HttpError(400, 'Choose approve or reject');
+  const h = db.prepare('SELECT user_id, label FROM history_orders WHERE id = ?').get(req.params.id);
+  if (!h) throw new HttpError(404, 'Not found');
+  db.prepare('UPDATE history_orders SET status = ? WHERE id = ?').run(decision, req.params.id);
+  log(`Order history "${h.label}" ${decision}`, { user_id: h.user_id });
+  res.json({ ok: true });
 }));
 
 // Upload a previous order (or a sales history export) for one wholesaler.
@@ -371,21 +507,24 @@ app.post('/api/admin/wholesalers/:id/history', requireAdmin, express.raw({ type:
     const g = groups.get(d); const cur = g.get(r.sku) || { name: r.name, qty: 0 }; cur.qty += r.qty; g.set(r.sku, cur);
   }
   if (!groups.size) throw new HttpError(400, undated ? 'Pick the date of this order (the file has no date column).' : 'No ordered quantities found. The sheet needs an "Item Number" column and a quantity column such as "Order", "Qty" or "Cases".');
-  const insH = db.prepare('INSERT INTO history_orders (user_id, order_date, label) VALUES (?, ?, ?)');
+  const insH = db.prepare('INSERT INTO history_orders (user_id, order_date, label, status, uploaded_by) VALUES (?, ?, ?, ?, ?)');
   const insL = db.prepare('INSERT INTO history_lines (history_id, sku, name, qty) VALUES (?, ?, ?, ?)');
+  const hstatus = isOwner(req) ? 'approved' : 'pending';
   let lines = 0;
   db.transaction(() => {
     for (const [d, g] of groups) {
-      const h = insH.run(w.id, d, label || (groups.size > 1 ? `Order ${d}` : 'Previous order')).lastInsertRowid;
+      const h = insH.run(w.id, d, label || (groups.size > 1 ? `Order ${d}` : 'Previous order'), hstatus, req.user.id).lastInsertRowid;
       for (const [sku, v] of g) { insL.run(h, sku, v.name || null, v.qty); lines++; }
     }
   })();
-  log(`Order history uploaded for ${w.business_name}: ${groups.size} order(s), ${lines} lines`, { user_id: w.id });
-  res.json({ orders: groups.size, lines, skipped_undated: undated, qty_column: parsed.qtyColumn, date_column: parsed.dateColumn });
+  log(`Order history uploaded for ${w.business_name} by ${req.user.contact_name || req.user.username}: ${groups.size} order(s), ${lines} lines${hstatus === 'pending' ? ' (waiting for owner approval)' : ''}`, { user_id: w.id });
+  res.json({ status: hstatus, orders: groups.size, lines, skipped_undated: undated, qty_column: parsed.qtyColumn, date_column: parsed.dateColumn });
 }));
 
 app.delete('/api/admin/history/:id', requireAdmin, wrap((req, res) => {
-  const r = db.prepare('DELETE FROM history_orders WHERE id = ?').run(req.params.id);
+  const r = isOwner(req) ? db.prepare('DELETE FROM history_orders WHERE id = ?').run(req.params.id)
+    : db.prepare("DELETE FROM history_orders WHERE id = ? AND status != 'approved' AND uploaded_by = ?").run(req.params.id, req.user.id);
+  if (!r.changes && !isOwner(req)) throw new HttpError(403, 'Only the owner can remove approved history');
   if (!r.changes) throw new HttpError(404, 'Not found');
   res.json({ ok: true });
 }));
@@ -522,20 +661,31 @@ app.get('/api/orders/:id/export.xlsx', requireUser, wrap(async (req, res) => {
 }));
 
 // ---------------- admin: settings ----------------
-app.get('/api/admin/settings', requireAdmin, (req, res) => res.json(getSettings()));
-app.put('/api/admin/settings', requireAdmin, wrap((req, res) => { setSettings(req.body || {}); res.json(getSettings()); }));
-app.get('/api/admin/activity', requireAdmin, (req, res) => {
+app.get('/api/admin/settings', requireOwner, (req, res) => res.json(getSettings()));
+app.put('/api/admin/settings', requireOwner, wrap((req, res) => { setSettings(req.body || {}); res.json(getSettings()); }));
+app.get('/api/admin/activity', requireOwner, (req, res) => {
   res.json(db.prepare(`SELECT a.*, u.business_name FROM activity a LEFT JOIN users u ON u.id = a.user_id ORDER BY a.id DESC LIMIT 200`).all());
 });
 
 // ---------------- admin: wholesalers ----------------
 app.get('/api/admin/wholesalers', requireAdmin, (req, res) => {
   res.json(db.prepare(`SELECT id, username, business_name, contact_name, email, phone, address, account_code, active, created_at,
-    website, verification_status, submitted_at, reviewed_at, resale_cert_expiry,
+    website, verification_status, submitted_at, reviewed_at, resale_cert_expiry, zip_codes, location_check, location_radius, terms_version, affiliates_declared_at,
+    (SELECT COUNT(*) FROM documents WHERE user_id = users.id AND status = 'pending') AS pending_docs,
+    (SELECT COUNT(*) FROM history_orders WHERE user_id = users.id AND status = 'pending') AS pending_history,
+    (SELECT COUNT(DISTINCT kind) FROM documents WHERE user_id = users.id AND status != 'rejected') AS doc_kinds,
     (SELECT COUNT(*) FROM history_orders WHERE user_id = users.id) + (SELECT COUNT(*) FROM orders WHERE user_id = users.id AND status != 'draft') AS history_orders,
     (SELECT MAX(expires) FROM sessions WHERE user_id = users.id) AS last_session
-    FROM users WHERE role = 'wholesaler' ORDER BY business_name COLLATE NOCASE`).all());
+    FROM users WHERE role = 'wholesaler' ORDER BY business_name COLLATE NOCASE`).all().map((w) => ({ ...w, terms_current: w.terms_version === portalTermsVersion() })));
 });
+function checkZips(raw, required) {
+  const zips = parseZips(raw);
+  const bad = String(raw || '').split(/[\s,;]+/).filter(Boolean).filter((z) => !/^\d{5}$/.test(z.trim().slice(0, 5)) || !zipInfo(z.trim().slice(0, 5)));
+  if (bad.length) throw new HttpError(400, `Unknown ZIP code: ${bad.join(', ')}`);
+  if (required && !zips.length) throw new HttpError(400, 'Enter the ZIP code(s) the customer will sign in from, or turn off the location check.');
+  return zips.join(', ') || null;
+}
+const radiusOf = (v) => Math.max(1, Math.min(500, parseInt(v, 10) || Number(getSettings().default_location_radius) || 50));
 
 app.post('/api/admin/wholesalers', requireAdmin, wrap((req, res) => {
   const b = req.body || {};
@@ -544,20 +694,38 @@ app.post('/api/admin/wholesalers', requireAdmin, wrap((req, res) => {
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw new HttpError(400, 'That username is already taken');
   if (!b.business_name) throw new HttpError(400, 'Business name is required');
   const password = b.password && String(b.password).length >= 8 ? String(b.password) : randomPassword();
-  const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, email, phone, address, account_code)
-    VALUES ('wholesaler', ?, ?, ?, ?, ?, ?, ?, ?)`).run(username, hashPassword(password), b.business_name, strOrNull(b.contact_name),
-    strOrNull(b.email), strOrNull(b.phone), strOrNull(b.address), strOrNull(b.account_code)).lastInsertRowid;
-  log(`Wholesaler account created: ${b.business_name} (${username})`, { user_id: id });
+  const locCheck = isOwner(req) && b.location_check === false ? 0 : 1;
+  const zips = checkZips(b.zip_codes, locCheck);
+  const website = b.website ? normalizeWebsite(b.website) : null;
+  if (b.website && !website) throw new HttpError(400, 'That website address doesn’t look right');
+  const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, email, phone, address, account_code,
+      zip_codes, location_radius, location_check, website, business_description, license_number, resale_cert_number, resale_cert_state, resale_cert_expiry, created_by)
+    VALUES ('wholesaler', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(username, hashPassword(password), b.business_name, strOrNull(b.contact_name),
+    strOrNull(b.email), strOrNull(b.phone), strOrNull(b.address), strOrNull(b.account_code), zips, radiusOf(b.location_radius), locCheck, website,
+    strOrNull(b.business_description), strOrNull(b.license_number), strOrNull(b.resale_cert_number), strOrNull(b.resale_cert_state), strOrNull(b.resale_cert_expiry), req.user.id).lastInsertRowid;
+  log(`Customer account created by ${req.user.contact_name || req.user.username}: ${b.business_name} (${username})${isOwner(req) ? '' : ' — waiting for owner approval'}`, { user_id: id });
   res.json({ id, username, password });
 }));
 
 app.put('/api/admin/wholesalers/:id', requireAdmin, wrap((req, res) => {
   const b = req.body || {};
-  db.prepare(`UPDATE users SET business_name = ?, contact_name = ?, email = ?, phone = ?, address = ?, account_code = ?, active = ?
-    WHERE id = ? AND role = 'wholesaler'`).run(b.business_name, strOrNull(b.contact_name), strOrNull(b.email), strOrNull(b.phone),
-    strOrNull(b.address), strOrNull(b.account_code), b.active ? 1 : 0, req.params.id);
-  if (!b.active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
-  res.json({ ok: true });
+  const cur = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'wholesaler'").get(req.params.id);
+  if (!cur) throw new HttpError(404, 'Wholesaler not found');
+  const owner = isOwner(req);
+  const active = owner ? (b.active ? 1 : 0) : cur.active;
+  const locCheck = owner && 'location_check' in b ? (b.location_check ? 1 : 0) : cur.location_check;
+  const zips = 'zip_codes' in b ? checkZips(b.zip_codes, locCheck) : cur.zip_codes;
+  const website = 'website' in b ? (b.website ? normalizeWebsite(b.website) : null) : cur.website;
+  if (b.website && !website) throw new HttpError(400, 'That website address doesn’t look right');
+  const v = (k) => (k in b ? strOrNull(b[k]) : cur[k]);
+  db.prepare(`UPDATE users SET business_name = ?, contact_name = ?, email = ?, phone = ?, address = ?, account_code = ?, active = ?,
+      zip_codes = ?, location_radius = ?, location_check = ?, website = ?, business_description = ?, license_number = ?,
+      resale_cert_number = ?, resale_cert_state = ?, resale_cert_expiry = ? WHERE id = ?`)
+    .run(b.business_name || cur.business_name, v('contact_name'), v('email'), v('phone'), v('address'), v('account_code'), active,
+      zips, 'location_radius' in b ? radiusOf(b.location_radius) : cur.location_radius, locCheck, website, v('business_description'),
+      v('license_number'), v('resale_cert_number'), v('resale_cert_state'), v('resale_cert_expiry'), cur.id);
+  if (!active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(cur.id);
+  res.json(profileOf(cur.id));
 }));
 
 app.post('/api/admin/wholesalers/:id/password', requireAdmin, wrap((req, res) => {
@@ -568,6 +736,53 @@ app.post('/api/admin/wholesalers/:id/password', requireAdmin, wrap((req, res) =>
   res.json({ password: pw });
 }));
 
+// ---------------- owner: team members ----------------
+app.get('/api/admin/staff', requireOwner, (req, res) => {
+  res.json(db.prepare(`SELECT id, username, contact_name, email, phone, active, created_at, (SELECT MAX(expires) FROM sessions WHERE user_id = users.id) AS last_session
+    FROM users WHERE role = 'staff' ORDER BY contact_name COLLATE NOCASE`).all());
+});
+app.post('/api/admin/staff', requireOwner, wrap((req, res) => {
+  const b = req.body || {};
+  const username = String(b.username || '').trim();
+  if (!/^[A-Za-z0-9._-]{3,40}$/.test(username)) throw new HttpError(400, 'Username must be 3–40 letters, numbers, dots, dashes or underscores');
+  if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw new HttpError(400, 'That username is already taken');
+  if (!strOrNull(b.contact_name)) throw new HttpError(400, 'Name is required');
+  const password = b.password && String(b.password).length >= 8 ? String(b.password) : randomPassword();
+  const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, email, phone, verification_status, location_check, created_by)
+    VALUES ('staff', ?, ?, ?, ?, ?, ?, 'approved', 0, ?)`).run(username, hashPassword(password), getSettings().company_name, b.contact_name.trim(), strOrNull(b.email), strOrNull(b.phone), req.user.id).lastInsertRowid;
+  log(`Team member added: ${b.contact_name} (${username})`, { user_id: id });
+  res.json({ id, username, password });
+}));
+app.put('/api/admin/staff/:id', requireOwner, wrap((req, res) => {
+  const b = req.body || {};
+  const r = db.prepare("UPDATE users SET contact_name = COALESCE(?, contact_name), email = ?, phone = ?, active = ? WHERE id = ? AND role = 'staff'")
+    .run(strOrNull(b.contact_name), strOrNull(b.email), strOrNull(b.phone), b.active ? 1 : 0, req.params.id);
+  if (!r.changes) throw new HttpError(404, 'Team member not found');
+  if (!b.active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+  res.json({ ok: true });
+}));
+app.post('/api/admin/staff/:id/password', requireOwner, wrap((req, res) => {
+  const pw = req.body && req.body.password && String(req.body.password).length >= 8 ? String(req.body.password) : randomPassword();
+  const r = db.prepare("UPDATE users SET pw_hash = ? WHERE id = ? AND role = 'staff'").run(hashPassword(pw), req.params.id);
+  if (!r.changes) throw new HttpError(404, 'Team member not found');
+  db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
+  res.json({ password: pw });
+}));
+
+// everything waiting for the owner
+app.get('/api/admin/approvals', requireOwner, (req, res) => {
+  const customers = db.prepare(`SELECT u.id, u.business_name, u.username, u.verification_status, u.submitted_at, u.created_at, c.contact_name AS created_by_name,
+      (SELECT COUNT(DISTINCT kind) FROM documents WHERE user_id = u.id AND status != 'rejected') AS doc_kinds
+    FROM users u LEFT JOIN users c ON c.id = u.created_by WHERE u.role = 'wholesaler' AND u.active = 1 AND u.verification_status IN ('pending','not_submitted')
+    ORDER BY u.verification_status = 'pending' DESC, u.created_at DESC`).all();
+  const documents = db.prepare(`SELECT d.id, d.kind, d.filename, d.size, d.uploaded_at, w.id AS user_id, w.business_name, s.contact_name AS by_name
+    FROM documents d JOIN users w ON w.id = d.user_id LEFT JOIN users s ON s.id = d.uploaded_by WHERE d.status = 'pending' ORDER BY d.id DESC`).all();
+  const history = db.prepare(`SELECT h.id, h.order_date, h.label, h.created_at, w.id AS user_id, w.business_name, s.contact_name AS by_name,
+      (SELECT COUNT(*) FROM history_lines WHERE history_id = h.id) AS lines, (SELECT COALESCE(SUM(qty),0) FROM history_lines WHERE history_id = h.id) AS cases
+    FROM history_orders h JOIN users w ON w.id = h.user_id LEFT JOIN users s ON s.id = h.uploaded_by WHERE h.status = 'pending' ORDER BY h.id DESC`).all();
+  res.json({ customers, documents, history, count: customers.filter((c) => c.verification_status === 'pending').length + documents.length + history.length });
+});
+
 // ---------------- admin: rounds ----------------
 app.get('/api/admin/rounds', requireAdmin, (req, res) => {
   res.json(db.prepare(`SELECT r.*,
@@ -577,7 +792,7 @@ app.get('/api/admin/rounds', requireAdmin, (req, res) => {
     FROM rounds r ORDER BY r.id DESC`).all());
 });
 
-app.post('/api/admin/rounds', requireAdmin, wrap((req, res) => {
+app.post('/api/admin/rounds', requireOwner, wrap((req, res) => {
   const b = req.body || {};
   if (!b.name) throw new HttpError(400, 'Name is required');
   const id = db.prepare('INSERT INTO rounds (name, due_date, expected_arrival, notes) VALUES (?, ?, ?, ?)')
@@ -590,7 +805,7 @@ app.post('/api/admin/rounds', requireAdmin, wrap((req, res) => {
   res.json({ id });
 }));
 
-app.put('/api/admin/rounds/:id', requireAdmin, wrap((req, res) => {
+app.put('/api/admin/rounds/:id', requireOwner, wrap((req, res) => {
   const r = getRound(req.params.id);
   const b = req.body || {};
   const status = ['draft', 'open', 'closed', 'complete'].includes(b.status) ? b.status : r.status;
@@ -601,7 +816,7 @@ app.put('/api/admin/rounds/:id', requireAdmin, wrap((req, res) => {
   res.json(getRound(r.id));
 }));
 
-app.delete('/api/admin/rounds/:id', requireAdmin, wrap((req, res) => {
+app.delete('/api/admin/rounds/:id', requireOwner, wrap((req, res) => {
   const r = getRound(req.params.id);
   const n = db.prepare("SELECT COUNT(*) c FROM orders WHERE round_id = ? AND status != 'draft'").get(r.id).c;
   if (n) throw new HttpError(400, 'This round has signed orders and cannot be deleted. Mark it complete instead.');
@@ -620,8 +835,24 @@ app.post('/api/admin/rounds/:id/import', requireAdmin, express.raw({ type: '*/*'
   res.json({ imported: n, notes: parsed.notes, price_source: parsed.priceSource, no_price: noPrice });
 }));
 
+// add one product to a round's list by hand
+app.post('/api/admin/rounds/:id/items', requireAdmin, wrap((req, res) => {
+  const r = getRound(req.params.id);
+  const b = req.body || {};
+  const sku = normSku(b.sku);
+  if (!sku || !/^[\w.-]{1,40}$/.test(sku)) throw new HttpError(400, 'Enter an item number');
+  if (!strOrNull(b.name)) throw new HttpError(400, 'Enter the item name');
+  const exists = db.prepare('SELECT active FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, sku);
+  if (exists && exists.active) throw new HttpError(400, `Item ${sku} is already on this list`);
+  const sort = (db.prepare('SELECT MAX(sort) m FROM round_items WHERE round_id = ?').get(r.id).m ?? -1) + 1;
+  insertRoundItems(r.id, [{ sku, name: b.name.trim(), pack: strOrNull(b.pack) || '', uom: strOrNull(b.uom) || '', price: Number(b.price) > 0 ? round2(b.price) : 0, note: strOrNull(b.note) || '' }]);
+  db.prepare('UPDATE round_items SET sort = ? WHERE round_id = ? AND sku = ?').run(sort, r.id, sku);
+  log(`Item added to "${r.name}" by ${req.user.contact_name || req.user.username}: ${sku} ${b.name.trim()}`, { round_id: r.id });
+  res.json({ ok: true });
+}));
+
 // reload prices only (before each order round, so every wholesaler orders at the same, current price)
-app.post('/api/admin/rounds/:id/prices', requireAdmin, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
+app.post('/api/admin/rounds/:id/prices', requireOwner, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
   const r = getRound(req.params.id);
   const parsed = await parseTemplate(req.body);
   if (!parsed.priceSource) throw new HttpError(400, 'No prices found. The file needs a price column, or a sheet with "Item Number" and "Regular Price for UOM 1".');
@@ -802,7 +1033,7 @@ app.get('/api/admin/rounds/:id/orders', requireAdmin, wrap((req, res) => {
   res.json({ round: r, orders: rows, missing });
 }));
 
-app.put('/api/admin/orders/:id', requireAdmin, wrap((req, res) => {
+app.put('/api/admin/orders/:id', requireOwner, wrap((req, res) => {
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!o) throw new HttpError(404, 'Order not found');
   const b = req.body || {};
@@ -820,7 +1051,7 @@ app.put('/api/admin/orders/:id', requireAdmin, wrap((req, res) => {
 }));
 
 // reopen: send back to the wholesaler (clears signature) or step back from confirmed
-app.post('/api/admin/orders/:id/status', requireAdmin, wrap((req, res) => {
+app.post('/api/admin/orders/:id/status', requireOwner, wrap((req, res) => {
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!o) throw new HttpError(404, 'Order not found');
   const to = req.body.status;
@@ -832,7 +1063,7 @@ app.post('/api/admin/orders/:id/status', requireAdmin, wrap((req, res) => {
   res.json({ ok: true });
 }));
 
-app.post('/api/admin/orders/:id/confirm', requireAdmin, wrap((req, res) => {
+app.post('/api/admin/orders/:id/confirm', requireOwner, wrap((req, res) => {
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!o) throw new HttpError(404, 'Order not found');
   if (o.status !== 'signed') throw new HttpError(400, o.status === 'draft' ? 'The wholesaler has not signed this PO yet' : 'Already confirmed');
@@ -848,7 +1079,7 @@ app.post('/api/admin/orders/:id/confirm', requireAdmin, wrap((req, res) => {
   res.json({ ok: true });
 }));
 
-app.post('/api/admin/orders/:id/invoice', requireAdmin, wrap((req, res) => {
+app.post('/api/admin/orders/:id/invoice', requireOwner, wrap((req, res) => {
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(req.params.id);
   if (!o) throw new HttpError(404, 'Order not found');
   if (!['confirmed', 'invoiced'].includes(o.status)) throw new HttpError(400, 'Confirm the final order before invoicing');
@@ -910,7 +1141,7 @@ app.get('/api/admin/rounds/:id/export/supplier.xlsx', requireAdmin, wrap(async (
   await sendWorkbook(res, wb, `${safe(c.round.name)}-supplier-order.xlsx`);
 }));
 
-app.get('/api/admin/rounds/:id/export/invoices.xlsx', requireAdmin, wrap(async (req, res) => {
+app.get('/api/admin/rounds/:id/export/invoices.xlsx', requireOwner, wrap(async (req, res) => {
   const r = getRound(req.params.id);
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Invoices');

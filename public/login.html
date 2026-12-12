@@ -18,18 +18,53 @@
     <button class="primary" style="width:100%;justify-content:center">Sign in</button>
     <p class="muted small" style="margin:0">Forgot your password? Contact us and we'll reset it.</p>
   </form>
+  <div class="card login-card stack hidden" id="loc">
+    <div><h1>Confirm your location</h1>
+    <p class="muted small" style="margin:0">For your security, we check that you're signing in from your business area.</p></div>
+    <div id="loc-body"></div>
+  </div>
 </div>
 <script src="/common.js"></script>
 <script>
+const goNext = (role) => {
+  const next = new URLSearchParams(location.search).get('next');
+  location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : (role === 'admin' || role === 'staff' ? '/admin' : '/portal');
+};
+// Step 2 for customers: confirm the device is in their business area
+function locationStep(role) {
+  $('#f').classList.add('hidden');
+  const box = $('#loc'); box.classList.remove('hidden');
+  const show = (html) => { $('#loc-body').innerHTML = html; };
+  const ask = () => {
+    show('<p>Confirming your location…</p><p class="small muted">Your phone or browser will ask to share your location. Please choose <b>Allow</b>.</p>');
+    if (!navigator.geolocation) return send({ error: 'unsupported' });
+    navigator.geolocation.getCurrentPosition(
+      (p) => send({ lat: p.coords.latitude, lng: p.coords.longitude, accuracy: p.coords.accuracy }),
+      (err) => send({ error: ({ 1: 'denied', 2: 'unavailable', 3: 'timeout' })[err.code] || 'error' }),
+      { enableHighAccuracy: false, timeout: 20000, maximumAge: 300000 });
+  };
+  const send = async (body) => {
+    try { await api('/api/login/location', { method: 'POST', body }); show('<p>Location confirmed ✓</p>'); goNext(role); }
+    catch (err) {
+      const denied = body.error === 'denied';
+      show(`<div class="notice bad">${esc(err.message)}</div>
+        ${denied ? '<p class="small muted">To allow it: on iPhone go to Settings → Privacy → Location Services → your browser → “While Using”. On Android or a computer, tap the lock icon next to the web address and allow Location.</p>' : ''}
+        <a class="btn primary" href="/login" style="justify-content:center;width:100%">Sign in again</a>`);
+    }
+  };
+  ask();
+}
 $('#f').addEventListener('submit', async (e) => {
   e.preventDefault();
   $('#err').classList.add('hidden');
   try {
     const r = await api('/api/login', { method: 'POST', body: { username: e.target.username.value, password: e.target.password.value } });
-    const next = new URLSearchParams(location.search).get('next');
-    location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : (r.role === 'admin' ? '/admin' : '/portal');
+    if (r.location_required) return locationStep(r.role);
+    goNext(r.role);
   } catch (err) { $('#err').textContent = err.message; $('#err').classList.remove('hidden'); }
 });
+// came back mid-way (password done, location not yet)
+fetch('/api/me', { credentials: 'same-origin' }).then((r) => r.json()).then((m) => { if (m && m.location_required) locationStep(m.user.role); }).catch(() => {});
 </script>
 </body>
 </html>

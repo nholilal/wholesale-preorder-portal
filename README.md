@@ -94,3 +94,19 @@ splits the file into one order per date. Orders signed in the portal are added a
 The order form shows the wholesaler's **last order** next to each line, plus a **suggested** quantity from their last
 4 orders (newest weighted most, blended with the latest order). Items they've stopped buying drop off, and a button
 fills in the suggested order for them to adjust.
+
+## Team, approvals and secure sign-in
+
+- **Owner and staff.** The `admin` login is the owner. Add staff under **Team**. Staff can add customers, upload customer
+  documents and order history, add items and import product lists, and work on consolidation and receiving.
+  Customers they add and files they upload wait in **Approvals** for the owner. Only the owner approves customers,
+  changes prices, settings and terms, confirms final orders and issues invoices.
+- **Documents come from your team.** Upload each customer's business license and resale certificate from
+  **Customers → Customer file**.
+- **Customer declaration.** On first sign-in a customer confirms their website and business description, lists every
+  other business they're involved in (or ticks none), and signs the portal access terms with their typed name.
+  Changing the portal terms in Settings makes every customer sign again. Affiliated businesses that match the
+  competitor list in Settings, or another customer, are flagged in the customer file.
+- **Location check.** After the password, the customer's phone or browser shares its location, which must be within
+  the allowed distance (default 50 miles) of one of their ZIP codes. Every check is logged in the customer file.
+  ZIP lookup is offline (zipcodes package).

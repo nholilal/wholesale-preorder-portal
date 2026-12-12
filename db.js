@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  role TEXT NOT NULL CHECK (role IN ('admin','wholesaler')),
+  role TEXT NOT NULL CHECK (role IN ('admin','staff','wholesaler')),
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
   pw_hash TEXT NOT NULL,
   business_name TEXT, contact_name TEXT, email TEXT, phone TEXT, address TEXT,
@@ -152,8 +152,50 @@ CREATE TABLE IF NOT EXISTS history_lines (
   PRIMARY KEY (history_id, sku)
 );
 `);
-// admins never need verifying
-db.prepare("UPDATE users SET verification_status = 'approved' WHERE role = 'admin' AND verification_status != 'approved'").run();
+// staff role: older databases only allowed admin/wholesaler, so rebuild the users table once
+{
+  const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get().sql;
+  if (!sql.includes("'staff'")) {
+    db.pragma('foreign_keys = OFF');
+    db.transaction(() => {
+      db.exec(sql.replace(/CREATE TABLE (IF NOT EXISTS )?users/, 'CREATE TABLE users_new').replace("('admin','wholesaler')", "('admin','staff','wholesaler')"));
+      db.exec('INSERT INTO users_new SELECT * FROM users; DROP TABLE users; ALTER TABLE users_new RENAME TO users;');
+    })();
+    db.pragma('foreign_keys = ON');
+  }
+}
+// where a customer may sign in from, what they've declared, and who added them
+addColumn('users', 'zip_codes', 'TEXT');                       // e.g. "77002, 77057"
+addColumn('users', 'location_radius', 'INTEGER NOT NULL DEFAULT 50'); // miles
+addColumn('users', 'location_check', 'INTEGER NOT NULL DEFAULT 1');
+addColumn('users', 'affiliates', 'TEXT');                      // JSON list
+addColumn('users', 'affiliates_none', 'INTEGER NOT NULL DEFAULT 0');
+addColumn('users', 'affiliates_declared_at', 'TEXT');
+addColumn('users', 'terms_version', 'TEXT');
+addColumn('users', 'terms_accepted_at', 'TEXT');
+addColumn('users', 'terms_name', 'TEXT');
+addColumn('users', 'terms_ip', 'TEXT');
+addColumn('users', 'created_by', 'INTEGER');
+addColumn('sessions', 'location_ok', 'INTEGER NOT NULL DEFAULT 1');
+// uploads by staff wait for the owner
+addColumn('documents', 'status', "TEXT NOT NULL DEFAULT 'approved'");   // pending | approved | rejected
+addColumn('documents', 'uploaded_by', 'INTEGER');
+addColumn('documents', 'review_note', 'TEXT');
+addColumn('history_orders', 'status', "TEXT NOT NULL DEFAULT 'approved'");
+addColumn('history_orders', 'uploaded_by', 'INTEGER');
+db.exec(`
+CREATE TABLE IF NOT EXISTS login_checks (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  at TEXT NOT NULL DEFAULT (datetime('now')),
+  ok INTEGER NOT NULL,
+  distance_mi REAL, accuracy_m REAL, lat REAL, lng REAL, nearest TEXT,
+  reason TEXT, ip TEXT
+);
+CREATE INDEX IF NOT EXISTS login_checks_user ON login_checks(user_id, at);
+`);
+// the owner and staff never need verifying
+db.prepare("UPDATE users SET verification_status = 'approved' WHERE role IN ('admin','staff') AND verification_status != 'approved'").run();
 
 // ---------- passwords ----------
 function hashPassword(pw) {
@@ -199,6 +241,28 @@ const DEFAULT_TERMS = `PRE-ORDER TERMS AND CONDITIONS
 
 11. Electronic signature. Typing your name and signing below has the same effect as a handwritten signature.`;
 
+const DEFAULT_PORTAL_TERMS = `PORTAL ACCESS TERMS
+
+These terms apply every time you use the {company} wholesale pre-order portal. They are separate from the terms on each Purchase Order.
+
+1. Your account. Your username and password are for your business only. Do not share them. You are responsible for all orders placed with your login. Tell us straight away if you think someone else has used it.
+
+2. Location check. To confirm it is really you, the portal checks your device's location when you sign in and compares it with the area we hold for your business. We use your location only for this check and keep a record of the result for security.
+
+3. Accurate information. The business details, website, description and documents you give us must be true and up to date. Tell us within 14 days if anything changes, including your resale certificate or business license.
+
+4. Affiliated businesses. You have told us about every other business you own, manage, work for or have a financial interest in. Tell us before you become involved in any other business that imports, distributes or sells similar products. We may decline orders from, or close the accounts of, businesses connected to our competitors.
+
+5. Confidential information. Our prices, product lists, order forms, arrival dates and your order history are confidential. Use them only to place orders with us. Do not share them with any other business, supplier or competitor.
+
+6. Resale. You buy for resale in the normal course of your business, as shown on your resale certificate. You must not resell our goods to businesses we have told you we do not supply.
+
+7. Your information. We keep your business details, documents, orders and sign-in records to run your account, meet tax and legal requirements, and prevent fraud. We do not sell them.
+
+8. Suspension. We may suspend or close your access if these terms are broken, if your documents are not valid, or if we cannot confirm your identity or location.
+
+9. Electronic acceptance. Typing your name and accepting below has the same effect as a handwritten signature. If we change these terms, we will ask you to accept them again before you continue.`;
+
 const DEFAULT_SETTINGS = {
   company_name: 'SA Import Company',
   company_address: '',
@@ -215,6 +279,9 @@ const DEFAULT_SETTINGS = {
   next_po: '1001',
   next_invoice: '1001',
   terms: DEFAULT_TERMS,
+  portal_terms: DEFAULT_PORTAL_TERMS,
+  competitors: '',
+  default_location_radius: '50',
   portal_notice: '',
 };
 
@@ -237,6 +304,11 @@ function nextNumber(kind) { // kind: 'po' | 'invoice'
     return (s[kind + '_prefix'] || '') + n;
   })();
 }
+function portalTermsText() {
+  const s = getSettings();
+  return (s.portal_terms || DEFAULT_PORTAL_TERMS).replaceAll('{company}', s.company_name || 'our');
+}
+const portalTermsVersion = () => crypto.createHash('sha256').update(portalTermsText()).digest('hex').slice(0, 12);
 function termsText() {
   const s = getSettings();
   return (s.terms || '').replaceAll('{company}', s.company_name || 'We').replaceAll('{payment_days}', s.payment_days || '14');
@@ -276,14 +348,18 @@ function seed() {
 }
 
 function seedDemo(password) {
+  if (!db.prepare("SELECT 1 FROM users WHERE username = 'teststaff'").get()) {
+    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name, verification_status) VALUES ('staff', 'teststaff', ?, 'Test Staff', 'Test Staff', 'approved')")
+      .run(hashPassword(password));
+  }
   if (!db.prepare("SELECT 1 FROM users WHERE username = 'newcustomer'").get()) {
-    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name) VALUES ('wholesaler', 'newcustomer', ?, 'New Customer (test)', 'Test')")
+    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name, location_check) VALUES ('wholesaler', 'newcustomer', ?, 'New Customer (test)', 'Test', 1)")
       .run(hashPassword(password));
   }
   if (db.prepare("SELECT 1 FROM users WHERE username = 'demo'").get()) return;
   const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, website, business_description,
-      verification_status, verification_note, reviewed_at) VALUES ('wholesaler', 'demo', ?, 'Demo Wholesaler', 'Demo', 'https://example.com',
-      'Test account with made-up order history.', 'approved', 'Test account', datetime('now'))`).run(hashPassword(password)).lastInsertRowid;
+      verification_status, verification_note, reviewed_at, location_check) VALUES ('wholesaler', 'demo', ?, 'Demo Wholesaler', 'Demo', 'https://example.com',
+      'Test account with made-up order history.', 'approved', 'Test account', datetime('now'), 0)`).run(hashPassword(password)).lastInsertRowid;
   const seedFile = path.join(__dirname, 'seed', 'products.json');
   if (!fs.existsSync(seedFile)) return;
   const products = JSON.parse(fs.readFileSync(seedFile, 'utf8'));
@@ -322,4 +398,4 @@ function insertRoundItems(roundId, products, { replace = false } = {}) {
   })();
 }
 
-module.exports = { seedDemo, db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems, DEFAULT_TERMS };
+module.exports = { portalTermsText, portalTermsVersion, seedDemo, db, hashPassword, verifyPassword, randomPassword, getSettings, setSettings, nextNumber, termsText, log, seed, insertRoundItems, DEFAULT_TERMS };
