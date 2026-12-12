@@ -393,10 +393,39 @@ app.delete('/api/admin/rounds/:id', requireAdmin, wrap((req, res) => {
 app.post('/api/admin/rounds/:id/import', requireAdmin, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
   const r = getRound(req.params.id);
   const parsed = await parseTemplate(req.body);
-  if (!parsed.rows.length) throw new HttpError(400, 'No products found. The sheet needs "Item Number", "Item Name" and a price column.');
+  if (!parsed.rows.length) throw new HttpError(400, 'No products found. The first sheet needs "Item Number" and "Item Name" columns.');
   const n = insertRoundItems(r.id, parsed.rows.map((p) => ({ ...p, note: p.note })), { replace: req.query.replace === '1' });
-  log(`Imported ${n} products into "${r.name}"`, { round_id: r.id });
-  res.json({ imported: n, notes: parsed.notes });
+  const noPrice = parsed.rows.filter((p) => p.price == null || p.price === 0).map((p) => `${p.sku} ${p.name}`);
+  log(`Imported ${n} products into "${r.name}" (prices from ${parsed.priceSource || 'nowhere'})`, { round_id: r.id });
+  res.json({ imported: n, notes: parsed.notes, price_source: parsed.priceSource, no_price: noPrice });
+}));
+
+// reload prices only (before each order round, so every wholesaler orders at the same, current price)
+app.post('/api/admin/rounds/:id/prices', requireAdmin, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
+  const r = getRound(req.params.id);
+  const parsed = await parseTemplate(req.body);
+  if (!parsed.priceSource) throw new HttpError(400, 'No prices found. The file needs a price column, or a sheet with "Item Number" and "Regular Price for UOM 1".');
+  const items = new Map(db.prepare('SELECT sku, name, price FROM round_items WHERE round_id = ? AND active = 1').all(r.id).map((i) => [normSku(i.sku), i]));
+  const setPrice = db.prepare('UPDATE round_items SET price = ? WHERE round_id = ? AND sku = ?');
+  const setDraft = db.prepare(`UPDATE order_lines SET unit_price = ? WHERE sku = ? AND order_id IN (SELECT id FROM orders WHERE round_id = ? AND status = 'draft')`);
+  const out = { updated: [], unchanged: 0, no_price: [], not_in_file: [], draft_lines_updated: 0, price_source: parsed.priceSource };
+  const seen = new Set();
+  db.transaction(() => {
+    for (const p of parsed.rows) {
+      const k = normSku(p.sku); const it = items.get(k);
+      if (!it || seen.has(k)) continue;
+      seen.add(k);
+      if (p.price == null || p.price === 0) { out.no_price.push(`${it.sku} ${it.name}`); continue; }
+      if (round2(it.price) === p.price) { out.unchanged++; continue; }
+      setPrice.run(p.price, r.id, it.sku);
+      out.draft_lines_updated += setDraft.run(p.price, it.sku, r.id).changes;
+      out.updated.push({ sku: it.sku, name: it.name, old: it.price, new: p.price });
+    }
+  })();
+  for (const [k, it] of items) if (!seen.has(k)) out.not_in_file.push(`${it.sku} ${it.name}`);
+  out.signed_orders = db.prepare("SELECT COUNT(*) c FROM orders WHERE round_id = ? AND status != 'draft'").get(r.id).c;
+  log(`Reloaded prices for "${r.name}": ${out.updated.length} changed, ${out.unchanged} unchanged`, { round_id: r.id });
+  res.json(out);
 }));
 
 // Bulk-set expected arrival for every item
@@ -702,9 +731,36 @@ async function parseTemplate(buf) {
     });
     if (map.sku && map.name) { headerRow = rn; cols = map; }
   });
-  if (!headerRow) return { rows: [], notes };
+  if (!headerRow) return { rows: [], notes, priceSource: null };
   for (let r = 1; r < headerRow; r++) { const t = ws.getRow(r).values.map(txt).filter(Boolean).join(' ').trim(); if (t) notes.push(t); }
   const rows = [];
+  // The order form often has no price column. Then take the case price from another sheet in the
+  // same workbook that has "Item Number" and "Regular Price for UOM 1" (the item export).
+  const priceMap = new Map();
+  let priceSource = cols.price ? `"${txt(ws.getRow(headerRow).getCell(cols.price).value).trim()}" column` : null;
+  if (!cols.price) {
+    for (const other of wb.worksheets.slice(1)) {
+      let skuCol = 0, priceCol = 0, prefer = 0, hdr = 0;
+      for (let r = 1; r <= Math.min(10, other.rowCount) && !hdr; r++) {
+        other.getRow(r).eachCell((cell, cn) => {
+          const t = txt(cell.value).trim().toLowerCase();
+          if (t === 'item number') skuCol = cn;
+          else if (t === 'regular price for uom 1') { priceCol = cn; prefer = 2; }
+          else if (t === 'regular price' && prefer < 1) { priceCol = cn; prefer = 1; }
+        });
+        if (skuCol && priceCol) hdr = r; else { skuCol = 0; priceCol = 0; prefer = 0; }
+      }
+      if (!hdr) continue;
+      for (let r = hdr + 1; r <= other.rowCount; r++) {
+        const row = other.getRow(r);
+        const k = normSku(txt(row.getCell(skuCol).value));
+        const v = row.getCell(priceCol).value;
+        if (k && v != null && v !== '' && num(v) > 0) priceMap.set(k, round2(num(v)));
+      }
+      priceSource = `"${txt(other.getRow(hdr).getCell(priceCol).value).trim()}" on sheet "${other.name}"`;
+      break;
+    }
+  }
   const maxKnown = Math.max(...Object.values(cols));
   for (let r = headerRow + 1; r <= ws.rowCount; r++) {
     const row = ws.getRow(r);
@@ -717,10 +773,11 @@ async function parseTemplate(buf) {
       if (t.length > 12 && isNaN(Number(t))) { note = t; break; }
     }
     rows.push({ sku, name, pack: cols.pack ? txt(row.getCell(cols.pack).value).trim() : '', uom: cols.uom ? txt(row.getCell(cols.uom).value).trim() : '',
-      price: cols.price ? round2(num(row.getCell(cols.price).value)) : 0, note, order: cols.order ? Math.max(0, Math.round(num(row.getCell(cols.order).value))) : 0 });
+      price: cols.price ? round2(num(row.getCell(cols.price).value)) : (priceMap.has(normSku(sku)) ? priceMap.get(normSku(sku)) : null), note, order: cols.order ? Math.max(0, Math.round(num(row.getCell(cols.order).value))) : 0 });
   }
-  return { rows, notes };
+  return { rows, notes, priceSource };
 }
+const normSku = (v) => String(v ?? '').trim().replace(/\.0+$/, '');
 
 async function sendWorkbook(res, wb, filename) {
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

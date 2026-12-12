@@ -229,13 +229,13 @@ function insertRoundItems(roundId, products, { replace = false } = {}) {
   const ins = db.prepare(`INSERT INTO round_items (round_id, sku, name, pack, uom, price, flag_note, sort)
     VALUES (@round_id, @sku, @name, @pack, @uom, @price, @flag_note, @sort)
     ON CONFLICT(round_id, sku) DO UPDATE SET name=excluded.name, pack=excluded.pack, uom=excluded.uom,
-      price=excluded.price, flag_note=excluded.flag_note, sort=excluded.sort, active=1`);
+      price=CASE WHEN @has_price = 1 THEN excluded.price ELSE round_items.price END, flag_note=excluded.flag_note, sort=excluded.sort, active=1`);
   return db.transaction(() => {
     if (replace) db.prepare('UPDATE round_items SET active = 0 WHERE round_id = ?').run(roundId);
     let i = 0;
     for (const p of products) {
       ins.run({ round_id: roundId, sku: String(p.sku), name: p.name, pack: p.pack ?? '', uom: p.uom ?? '',
-        price: Number(p.price) || 0, flag_note: p.note || p.flag_note || '', sort: i++ });
+        price: p.price == null ? 0 : Number(p.price) || 0, has_price: p.price == null ? 0 : 1, flag_note: p.note || p.flag_note || '', sort: i++ });
     }
     return i;
   })();

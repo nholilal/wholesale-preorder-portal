@@ -71,3 +71,10 @@ If you don't set ADMIN_PASSWORD, a random password is printed in the server log 
 - Wholesalers can only reach their own orders and documents. Admin pages and data need an admin login.
 - Every signed PO stores the signer's name, the drawn signature, the time, the IP address and a copy of the terms as they were at signing.
 - Always run it over HTTPS (Render does this for you).
+
+## Prices for each order round
+
+Before you open a round, click **Reload prices from Excel** on the round and upload the latest pre-order form.
+Prices come from the form's price column or, if it has none, from the sheet with "Item Number" and
+"Regular Price for UOM 1" (the item export, e.g. Sheet2). Unsigned orders move to the new prices; signed POs
+keep the prices they were signed at. Products with no price in the file keep their old price and are listed.

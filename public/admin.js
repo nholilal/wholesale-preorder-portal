@@ -62,6 +62,7 @@ function roundCard(r) {
     <div class="row">
       <button class="primary" data-act="save">Save</button>
       <button data-act="import">Import products from Excel</button>
+      <button data-act="prices">Reload prices from Excel</button>
       <a class="btn" href="#consolidation/${r.id}">Consolidated order</a>
       <a class="btn" href="#orders/${r.id}">Orders &amp; invoices</a>
       <span class="spacer"></span>
@@ -79,8 +80,21 @@ function wireRound(el, id) {
   $('[data-act=import]', el).onclick = async () => {
     const f = await pickFile('.xlsx'); if (!f) return;
     const replace = confirm('Replace the product list?\n\nOK = replace (products missing from the file are hidden)\nCancel = add/update only');
-    try { const r = await api(`/api/admin/rounds/${id}/import${replace ? '?replace=1' : ''}`, { method: 'POST', body: f }); toast(`Imported ${r.imported} products`); showRounds(); }
+    try { const r = await api(`/api/admin/rounds/${id}/import${replace ? '?replace=1' : ''}`, { method: 'POST', body: f }); toast(`Imported ${r.imported} products`); if (r.no_price && r.no_price.length) alert(`Prices taken from ${r.price_source || 'nowhere'}.\n\n${r.no_price.length} product(s) have no price in the file:\n` + r.no_price.slice(0, 15).join('\n') + (r.no_price.length > 15 ? `\n…and ${r.no_price.length - 15} more` : '')); showRounds(); }
     catch (e) { fail(e); }
+  };
+  $('[data-act=prices]', el).onclick = async () => {
+    const f = await pickFile('.xlsx'); if (!f) return;
+    try {
+      const r = await api(`/api/admin/rounds/${id}/prices`, { method: 'POST', body: f });
+      const lines = [`Prices taken from ${r.price_source}.`, `${r.updated.length} changed, ${r.unchanged} unchanged.`];
+      if (r.draft_lines_updated) lines.push(`${r.draft_lines_updated} lines in unsigned orders now use the new prices.`);
+      if (r.signed_orders) lines.push(`${r.signed_orders} signed PO(s) keep the prices they signed for; final invoices use the current price when you confirm the order.`);
+      if (r.no_price.length) lines.push(`\nNo price in the file (kept the old price):\n` + r.no_price.slice(0, 15).join('\n') + (r.no_price.length > 15 ? `\n…and ${r.no_price.length - 15} more` : ''));
+      if (r.not_in_file.length) lines.push(`\nNot in the file (kept the old price): ${r.not_in_file.length}`);
+      if (r.updated.length) lines.push(`\nChanges:\n` + r.updated.slice(0, 15).map((u) => `${u.name}: ${money(u.old)} → ${money(u.new)}`).join('\n') + (r.updated.length > 15 ? `\n…and ${r.updated.length - 15} more` : ''));
+      alert(lines.join('\n')); showRounds();
+    } catch (e) { fail(e); }
   };
   $('[data-act=delete]', el).onclick = async () => {
     if (!confirm('Delete this order round and its product list?')) return;
