@@ -215,12 +215,17 @@ function seed() {
     console.log(' Change it after first login (Settings > My password).');
     console.log('==============================================\n');
   }
+  // optional test wholesaler, so the order form can be tried straight away
+  if (process.env.DEMO_PASSWORD && !db.prepare("SELECT 1 FROM users WHERE username = 'demo'").get()) {
+    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name) VALUES ('wholesaler', 'demo', ?, 'Demo Wholesaler', 'Demo')")
+      .run(hashPassword(process.env.DEMO_PASSWORD));
+  }
   const roundCount = db.prepare('SELECT COUNT(*) c FROM rounds').get().c;
   const seedFile = path.join(__dirname, 'seed', 'products.json');
   if (!roundCount && fs.existsSync(seedFile)) {
     const products = JSON.parse(fs.readFileSync(seedFile, 'utf8'));
-    const r = db.prepare("INSERT INTO rounds (name, status, notes) VALUES (?, 'draft', ?)")
-      .run('January 2027 Pre-Order (arrival March 2027)', 'Products loaded from the Afri Imports pre-order form. Set the due date and expected arrival, then open the round.');
+    const r = db.prepare("INSERT INTO rounds (name, status, notes) VALUES (?, 'open', ?)")
+      .run('January 2027 Pre-Order (arrival March 2027)', 'Order form for January 2027, for arrival March 2027. Prices are suggested and may change before invoicing.');
     insertRoundItems(r.lastInsertRowid, products);
   }
 }
