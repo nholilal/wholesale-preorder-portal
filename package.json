@@ -5,7 +5,7 @@
   "description": "Wholesaler pre-order portal: online order forms, signed POs, consolidation, receiving, allocation, final confirmations and invoices.",
   "main": "server.js",
   "scripts": { "start": "node server.js" },
-  "engines": { "node": ">=20" },
+  "engines": { "node": "22.x" },
   "dependencies": {
     "better-sqlite3": "^11.7.0",
     "exceljs": "^4.4.0",
