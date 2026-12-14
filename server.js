@@ -1321,81 +1321,95 @@ const SOURCE_LABEL = { supplier: 'Supplier', purchased: 'Purchased by us', mixed
 const STATUS_LABEL = { pending: 'Not yet ordered', ordered: 'Ordered', not_available: 'Not available', cancelled: 'Cancelled' };
 
 // ---------------- Excel template parsing ----------------
-async function parseTemplate(buf) {
+// ---- spreadsheet reading ----
+// Order forms can be large (a hidden item export with thousands of rows and 100+ columns), so workbooks are
+// streamed row by row instead of loaded whole; loading them whole runs the server out of memory.
+const cellTxt = (v) => {
+  if (v == null) return '';
+  if (v instanceof Date) return v.toISOString();
+  if (typeof v === 'object') { if (v.richText) return v.richText.map((t) => t.text).join(''); if ('result' in v) return String(v.result ?? ''); if (v.text) return String(v.text); if (v.error) return ''; }
+  return String(v);
+};
+const cellNum = (v) => { if (v && typeof v === 'object' && 'result' in v) v = v.result; const n = Number(String(v ?? '').replace(/[^0-9.\-]/g, '')); return Number.isFinite(n) ? n : 0; };
+// visit(sheetIndex, sheetName) returns { row(values, rowNumber) } or null to skip that sheet. values is 1-indexed.
+async function streamSheets(buf, visit) {
   if (!buf || !buf.length) throw new HttpError(400, 'No file received');
-  const wb = new ExcelJS.Workbook();
-  try { await wb.xlsx.load(buf); } catch { throw new HttpError(400, 'That file could not be read. Please upload an .xlsx file.'); }
-  const ws = wb.worksheets[0];
-  const txt = (v) => { if (v == null) return ''; if (typeof v === 'object') { if (v.richText) return v.richText.map((t) => t.text).join(''); if ('result' in v) return String(v.result ?? ''); if (v.text) return String(v.text); } return String(v); };
-  const num = (v) => { if (v && typeof v === 'object' && 'result' in v) v = v.result; const n = Number(String(v ?? '').replace(/[^0-9.\-]/g, '')); return Number.isFinite(n) ? n : 0; };
-  let headerRow = null, cols = {};
-  const notes = [];
-  ws.eachRow({ includeEmpty: false }, (row, rn) => {
-    if (headerRow) return;
-    const map = {};
-    row.eachCell((cell, cn) => {
-      const t = txt(cell.value).trim().toLowerCase();
-      if (t === 'item number' || t === 'item no' || t === 'sku') map.sku = cn;
-      else if (t === 'item name' || t === 'description') map.name = cn;
-      else if (t === 'attribute' || t === 'pack') map.pack = cn;
-      else if (t.startsWith('unit of measure')) map.uom = cn;
-      else if (t.includes('cost') || t.includes('price')) map.price = cn;
-      else if (t === 'order' || t === 'qty' || t === 'quantity') map.order = cn;
-    });
-    if (map.sku && map.name) { headerRow = rn; cols = map; }
+  if (buf.length < 4 || buf[0] !== 0x50 || buf[1] !== 0x4b) throw new HttpError(400, 'That file could not be read. Please upload an .xlsx file (in Google Sheets: File → Download → Microsoft Excel).');
+  const { Readable } = require('stream');
+  const reader = new ExcelJS.stream.xlsx.WorkbookReader(Readable.from([buf]), { sharedStrings: 'cache', hyperlinks: 'ignore', styles: 'ignore', worksheets: 'emit', entries: 'emit' });
+  let idx = 0;
+  try {
+    for await (const ws of reader) {
+      const h = visit(idx, ws.name || `Sheet ${idx + 1}`); idx++;
+      for await (const row of ws) { if (h) h.row(row.values || [], row.number); }
+    }
+  } catch (e) {
+    if (e instanceof HttpError) throw e;
+    console.error('xlsx read failed:', e.message);
+    throw new HttpError(400, 'That file could not be read. Please upload an .xlsx file.');
+  }
+}
+
+async function parseTemplate(buf) {
+  let headerRow = null, cols = {}, maxKnown = 0, priceSource = null;
+  const pre = []; const notes = []; const rows = []; const priceMap = new Map();
+  await streamSheets(buf, (i, name) => {
+    if (i === 0) {
+      return { row(v, rn) {
+        if (!headerRow) {
+          const map = {};
+          v.forEach((val, cn) => {
+            const t = cellTxt(val).trim().toLowerCase();
+            if (t === 'item number' || t === 'item no' || t === 'sku') map.sku = cn;
+            else if (t === 'item name' || t === 'description') map.name = cn;
+            else if (t === 'attribute' || t === 'pack') map.pack = cn;
+            else if (t.startsWith('unit of measure')) map.uom = cn;
+            else if (t.includes('cost') || t.includes('price')) { map.price = cn; map.priceName = cellTxt(val).trim(); }
+            else if (t === 'order' || t === 'qty' || t === 'quantity') map.order = cn;
+          });
+          if (map.sku && map.name) {
+            headerRow = rn; cols = map; maxKnown = Math.max(...['sku', 'name', 'pack', 'uom', 'price', 'order'].map((k) => map[k] || 0));
+            if (map.price) priceSource = `"${map.priceName}" column`;
+            notes.push(...pre);
+          } else if (pre.length < 50) { const t = v.map(cellTxt).filter(Boolean).join(' ').trim(); if (t) pre.push(t); }
+          return;
+        }
+        const sku = cellTxt(v[cols.sku]).trim(), nm = cellTxt(v[cols.name]).trim();
+        if (!sku || !nm) return;
+        let note = '';
+        for (let c = maxKnown + 1; c <= maxKnown + 6; c++) { const t = cellTxt(v[c]).trim(); if (t.length > 12 && isNaN(Number(t))) { note = t; break; } }
+        rows.push({ sku, name: nm, pack: cols.pack ? cellTxt(v[cols.pack]).trim() : '', uom: cols.uom ? cellTxt(v[cols.uom]).trim() : '',
+          price: cols.price ? round2(cellNum(v[cols.price])) : null, note, order: cols.order ? Math.max(0, Math.round(cellNum(v[cols.order]))) : 0 });
+      } };
+    }
+    // The order form often has no price column. Then take the case price from another sheet that has
+    // "Item Number" and "Regular Price for UOM 1" (the item export).
+    if (cols.price || priceSource) return null;
+    let skuCol = 0, priceCol = 0, hdr = 0;
+    return { row(v, rn) {
+      if (priceSource && !hdr) return;
+      if (!hdr) {
+        if (rn > 10) return;
+        let s = 0, p = 0, prefer = 0, pname = '';
+        v.forEach((val, cn) => {
+          const t = cellTxt(val).trim().toLowerCase();
+          if (t === 'item number') s = cn;
+          else if (t === 'regular price for uom 1') { p = cn; prefer = 2; pname = cellTxt(val).trim(); }
+          else if (t === 'regular price' && prefer < 1) { p = cn; prefer = 1; pname = cellTxt(val).trim(); }
+        });
+        if (s && p) { hdr = rn; skuCol = s; priceCol = p; priceSource = `"${pname}" on sheet "${name}"`; }
+        return;
+      }
+      const k = normSku(cellTxt(v[skuCol])); const pv = v[priceCol];
+      if (k && pv != null && pv !== '' && cellNum(pv) > 0) priceMap.set(k, round2(cellNum(pv)));
+    } };
   });
   if (!headerRow) return { rows: [], notes, priceSource: null };
-  for (let r = 1; r < headerRow; r++) { const t = ws.getRow(r).values.map(txt).filter(Boolean).join(' ').trim(); if (t) notes.push(t); }
-  const rows = [];
-  // The order form often has no price column. Then take the case price from another sheet in the
-  // same workbook that has "Item Number" and "Regular Price for UOM 1" (the item export).
-  const priceMap = new Map();
-  let priceSource = cols.price ? `"${txt(ws.getRow(headerRow).getCell(cols.price).value).trim()}" column` : null;
-  if (!cols.price) {
-    for (const other of wb.worksheets.slice(1)) {
-      let skuCol = 0, priceCol = 0, prefer = 0, hdr = 0;
-      for (let r = 1; r <= Math.min(10, other.rowCount) && !hdr; r++) {
-        other.getRow(r).eachCell((cell, cn) => {
-          const t = txt(cell.value).trim().toLowerCase();
-          if (t === 'item number') skuCol = cn;
-          else if (t === 'regular price for uom 1') { priceCol = cn; prefer = 2; }
-          else if (t === 'regular price' && prefer < 1) { priceCol = cn; prefer = 1; }
-        });
-        if (skuCol && priceCol) hdr = r; else { skuCol = 0; priceCol = 0; prefer = 0; }
-      }
-      if (!hdr) continue;
-      for (let r = hdr + 1; r <= other.rowCount; r++) {
-        const row = other.getRow(r);
-        const k = normSku(txt(row.getCell(skuCol).value));
-        const v = row.getCell(priceCol).value;
-        if (k && v != null && v !== '' && num(v) > 0) priceMap.set(k, round2(num(v)));
-      }
-      priceSource = `"${txt(other.getRow(hdr).getCell(priceCol).value).trim()}" on sheet "${other.name}"`;
-      break;
-    }
-  }
-  const maxKnown = Math.max(...Object.values(cols));
-  for (let r = headerRow + 1; r <= ws.rowCount; r++) {
-    const row = ws.getRow(r);
-    const sku = txt(row.getCell(cols.sku).value).trim();
-    const name = txt(row.getCell(cols.name).value).trim();
-    if (!sku || !name) continue;
-    let note = '';
-    for (let c = maxKnown + 1; c <= Math.min(ws.columnCount, maxKnown + 6); c++) {
-      const t = txt(row.getCell(c).value).trim();
-      if (t.length > 12 && isNaN(Number(t))) { note = t; break; }
-    }
-    rows.push({ sku, name, pack: cols.pack ? txt(row.getCell(cols.pack).value).trim() : '', uom: cols.uom ? txt(row.getCell(cols.uom).value).trim() : '',
-      price: cols.price ? round2(num(row.getCell(cols.price).value)) : (priceMap.has(normSku(sku)) ? priceMap.get(normSku(sku)) : null), note, order: cols.order ? Math.max(0, Math.round(num(row.getCell(cols.order).value))) : 0 });
-  }
+  if (!cols.price) for (const r of rows) { const k = normSku(r.sku); r.price = priceMap.has(k) ? priceMap.get(k) : null; }
   return { rows, notes, priceSource };
 }
+
 async function parseHistory(buf) {
-  if (!buf || !buf.length) throw new HttpError(400, 'No file received');
-  const wb = new ExcelJS.Workbook();
-  try { await wb.xlsx.load(buf); } catch { throw new HttpError(400, 'That file could not be read. Please upload an .xlsx file.'); }
-  const txt = (v) => { if (v == null) return ''; if (v instanceof Date) return v.toISOString(); if (typeof v === 'object') { if (v.richText) return v.richText.map((t) => t.text).join(''); if ('result' in v) return String(v.result ?? ''); if (v.text) return String(v.text); } return String(v); };
-  const num = (v) => { if (v && typeof v === 'object' && 'result' in v) v = v.result; const n = Number(String(v ?? '').replace(/[^0-9.\-]/g, '')); return Number.isFinite(n) ? n : 0; };
   const toDate = (v) => {
     if (v && typeof v === 'object' && 'result' in v) v = v.result;
     if (v instanceof Date && !isNaN(v)) return v.toISOString().slice(0, 10);
@@ -1407,31 +1421,33 @@ async function parseHistory(buf) {
   };
   const QTY = ['order', 'orders', 'qty', 'quantity', 'cases', 'qty ordered', 'quantity ordered', 'order qty', 'cases ordered', 'ordered', 'qty (cases)', 'confirmed cases', 'cases shipped', 'qty shipped', 'quantity shipped'];
   const DATE = ['date', 'order date', 'invoice date', 'ship date', 'po date', 'shipped date'];
-  for (const ws of wb.worksheets) {
-    let hdr = 0, cols = {};
-    for (let r = 1; r <= Math.min(30, ws.rowCount) && !hdr; r++) {
-      const map = {};
-      ws.getRow(r).eachCell((cell, cn) => {
-        const t = txt(cell.value).trim().toLowerCase().replace(/\s+/g, ' ');
-        if (['item number', 'item no', 'item #', 'item', 'sku', 'product code', 'item code'].includes(t) && !map.sku) map.sku = cn;
-        else if (['item name', 'description', 'product', 'product name', 'item description'].includes(t) && !map.name) map.name = cn;
-        else if (QTY.includes(t) && !map.qty) { map.qty = cn; map.qtyName = t; }
-        else if (DATE.includes(t) && !map.date) { map.date = cn; map.dateName = t; }
-      });
-      if (map.sku && map.qty) { hdr = r; cols = map; }
-    }
-    if (!hdr) continue;
-    const rows = [];
-    for (let r = hdr + 1; r <= ws.rowCount; r++) {
-      const row = ws.getRow(r);
-      const sku = normSku(txt(row.getCell(cols.sku).value));
-      const qty = Math.round(num(row.getCell(cols.qty).value));
-      if (!sku || !(qty > 0)) continue;
-      rows.push({ sku, qty, name: cols.name ? txt(row.getCell(cols.name).value).trim() : '', date: cols.date ? toDate(row.getCell(cols.date).value) : null });
-    }
-    return { rows, qtyColumn: cols.qtyName, dateColumn: cols.dateName || null };
-  }
-  throw new HttpError(400, 'Could not find the columns. The sheet needs an "Item Number" column and a quantity column such as "Order", "Qty" or "Cases".');
+  let found = null; const rows = [];
+  await streamSheets(buf, () => {
+    if (found) return null;
+    let cols = null;
+    return { row(v, rn) {
+      if (found && !cols) return;
+      if (!cols) {
+        if (rn > 30) return;
+        const map = {};
+        v.forEach((val, cn) => {
+          const t = cellTxt(val).trim().toLowerCase().replace(/\s+/g, ' ');
+          if (['item number', 'item no', 'item #', 'item', 'sku', 'product code', 'item code'].includes(t) && !map.sku) map.sku = cn;
+          else if (['item name', 'description', 'product', 'product name', 'item description'].includes(t) && !map.name) map.name = cn;
+          else if (QTY.includes(t) && !map.qty) { map.qty = cn; map.qtyName = t; }
+          else if (DATE.includes(t) && !map.date) { map.date = cn; map.dateName = t; }
+        });
+        if (map.sku && map.qty) { cols = map; found = map; }
+        return;
+      }
+      const sku = normSku(cellTxt(v[cols.sku]));
+      const qty = Math.round(cellNum(v[cols.qty]));
+      if (!sku || !(qty > 0)) return;
+      rows.push({ sku, qty, name: cols.name ? cellTxt(v[cols.name]).trim() : '', date: cols.date ? toDate(v[cols.date]) : null });
+    } };
+  });
+  if (!found) throw new HttpError(400, 'Could not find the columns. The sheet needs an "Item Number" column and a quantity column such as "Order", "Qty" or "Cases".');
+  return { rows, qtyColumn: found.qtyName, dateColumn: found.dateName || null };
 }
 const normSku = (v) => String(v ?? '').trim().replace(/\.0+$/, '');
 

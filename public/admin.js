@@ -532,16 +532,24 @@ async function historyDialog(w) {
           <label class="field">Name (optional)<input id="hlabel" placeholder="e.g. October 2026 pre-order"></label>
         </div>
         <div class="row"><button class="primary" id="hup">Choose Excel file…</button></div>
+        <div id="hmsg"></div>
       </div>
     </div>
     <div class="dlg-foot"><button class="primary" data-close>Done</button></div>`, { wide: true });
+  const hmsg = (html, cls = 'bad') => { $('#hmsg', d).innerHTML = html ? `<div class="notice ${cls}">${html}</div>` : ''; };
   $('#hup', d).onclick = async () => {
+    hmsg('');
+    const date = $('#hdate', d).value;
+    if (!date) { hmsg('Enter the <b>order date</b> first. If your file has a Date column, any date is fine: the file\'s dates are used.'); $('#hdate', d).focus(); return; }
+    if (date > new Date().toISOString().slice(0, 10)) { hmsg('The order date can\'t be in the future.'); return; }
     const f = await pickFile('.xlsx'); if (!f) return;
+    if (!/\.xlsx$/i.test(f.name)) { hmsg('Please choose an Excel <b>.xlsx</b> file. From Google Sheets: File → Download → Microsoft Excel.'); return; }
+    const b = $('#hup', d); b.disabled = true; b.textContent = 'Uploading…';
     try {
-      const r = await api(`/api/admin/wholesalers/${w.id}/history?date=${encodeURIComponent($('#hdate', d).value)}&label=${encodeURIComponent($('#hlabel', d).value)}`, { method: 'POST', body: f });
+      const r = await api(`/api/admin/wholesalers/${w.id}/history?date=${encodeURIComponent(date)}&label=${encodeURIComponent($('#hlabel', d).value)}`, { method: 'POST', body: f });
       d.close(); toast(`Added ${r.orders} order${r.orders > 1 ? 's' : ''} (${r.lines} lines)${r.status === 'pending' ? ', waiting for owner approval' : ''}${r.skipped_undated ? ` — ${r.skipped_undated} rows had no date and were skipped` : ''}`);
       historyDialog(w); refreshList();
-    } catch (e) { fail(e); }
+    } catch (e) { hmsg(esc(e.message)); b.disabled = false; b.textContent = 'Choose Excel file…'; }
   };
   d.addEventListener('click', async (e) => {
     const hv = e.target.closest('button[data-hv]');
