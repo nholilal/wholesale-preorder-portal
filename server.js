@@ -478,6 +478,36 @@ app.get('/api/admin/wholesalers/:id/history', requireAdmin, wrap((req, res) => {
     .map((o) => ({ ...o, source: 'upload' }));
   res.json([...other, ...h]);
 }));
+// What a customer's order form will suggest for a round, plus anything that stops it showing
+app.get('/api/admin/wholesalers/:id/suggestions', requireAdmin, wrap((req, res) => {
+  const w = db.prepare("SELECT * FROM users WHERE id = ? AND role = 'wholesaler'").get(req.params.id);
+  if (!w) throw new HttpError(404, 'Wholesaler not found');
+  const round = req.query.round ? getRound(req.query.round) : db.prepare("SELECT * FROM rounds WHERE status IN ('open','draft') ORDER BY status = 'open' DESC, id DESC").get();
+  if (!round) return res.json({ round: null, lines: [], history: [], blockers: ['There is no open order round.'] });
+  const items = db.prepare('SELECT sku, name, price FROM round_items WHERE round_id = ? AND active = 1 ORDER BY sort').all(round.id);
+  const bySku = new Map(items.map((i) => [i.sku, i]));
+  const history = historyFor(w.id, round.id);
+  const sug = suggestionsFrom(history);
+  const last = history[0] ? history[0].qty : {};
+  const lines = Object.entries(sug).filter(([k]) => bySku.has(k)).map(([sku, v]) => ({ sku, name: bySku.get(sku).name, price: bySku.get(sku).price, last: last[sku] || 0, ...v }))
+    .sort((a, b) => b.qty - a.qty || a.name.localeCompare(b.name));
+  const histSkus = new Set(history.slice(0, SUGGEST_ORDERS).flatMap((h) => Object.keys(h.qty)));
+  const notOnForm = [...histSkus].filter((k) => !bySku.has(k)).length;
+  const pending = db.prepare("SELECT COUNT(*) n FROM history_orders WHERE user_id = ? AND status = 'pending'").get(w.id).n;
+  const blockers = [];
+  if (!history.length) blockers.push(pending ? `${pending} uploaded order(s) are waiting for owner approval. Approve them under Approvals and they'll be used.` : 'No past orders yet. Upload one under Order history.');
+  else if (!lines.length) blockers.push('None of the items in their past orders are on this round\'s product list, so there is nothing to suggest.');
+  if (pending && history.length) blockers.push(`${pending} more uploaded order(s) are waiting for owner approval and aren't used yet.`);
+  const needs = onboardingNeeds(w);
+  const status = [];
+  if (w.verification_status !== 'approved') status.push('approve the customer');
+  if (needs.includes('details')) status.push('the customer completes their details and other businesses');
+  if (needs.includes('terms')) status.push('the customer signs the portal terms');
+  if (w.location_check && !parseZips(w.zip_codes).length) status.push('add a ZIP code so they can sign in (or turn off the location check)');
+  res.json({ round: { id: round.id, name: round.name, status: round.status }, history: history.slice(0, SUGGEST_ORDERS).map((h) => ({ date: h.date, label: h.label, lines: Object.keys(h.qty).length })),
+    lines, total_cases: lines.reduce((a, l) => a + l.qty, 0), value: round2(lines.reduce((a, l) => a + l.qty * l.price, 0)), not_on_form: notOnForm, blockers, before_they_see_it: status });
+}));
+
 app.post('/api/admin/history/:id/review', requireOwner, wrap((req, res) => {
   const decision = { approve: 'approved', reject: 'rejected' }[(req.body || {}).decision];
   if (!decision) throw new HttpError(400, 'Choose approve or reject');

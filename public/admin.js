@@ -518,6 +518,7 @@ async function historyDialog(w) {
   let used = 0;
   const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">${esc(w.business_name)} — order history</h2><div class="small muted">Used for the "Last order" and "Suggested" columns on their order form. The 4 most recent approved orders drive the suggestion.</div></div></div>
     <div class="dlg-body stack">
+      <div id="sugprev"><p class="small muted">Loading suggested order…</p></div>
       <div class="table-wrap"><table><thead><tr><th>Date</th><th>Order</th><th>From</th><th class="num">Lines</th><th class="num">Cases</th><th></th></tr></thead><tbody>
       ${h.map((o) => { const inUse = o.status === 'approved' && used++ < 4; return `<tr><td>${fmtDate(o.date)}</td><td>${esc(o.label)} ${o.status !== 'approved' ? badge(o.status, { pending: 'Waiting for owner', rejected: 'Rejected' }[o.status]) : inUse ? '<span class="badge open">used</span>' : ''}</td>
         <td class="small">${o.source === 'portal' ? 'Ordered here' : 'Uploaded' + (o.by_name ? ' by ' + esc(o.by_name) : '')}</td><td class="num">${int(o.lines)}</td><td class="num">${int(o.cases)}</td>
@@ -536,6 +537,19 @@ async function historyDialog(w) {
       </div>
     </div>
     <div class="dlg-foot"><button class="primary" data-close>Done</button></div>`, { wide: true });
+  api(`/api/admin/wholesalers/${w.id}/suggestions`).then((p) => {
+    const arrow = (t) => ({ up: '<span class="trend up">▲</span>', down: '<span class="trend down">▼</span>', new: '<span class="trend new">new</span>' }[t] || '');
+    const sug = p.lines.filter((l) => l.qty > 0);
+    $('#sugprev', d).innerHTML = `<div class="card stack insight" style="background:var(--paper)">
+      <h3 style="margin:0">Suggested order ${p.round ? `for ${esc(p.round.name)}` : ''}</h3>
+      ${p.blockers.map((b) => `<div class="notice">${esc(b)}</div>`).join('')}
+      ${p.history.length ? `<div class="small muted">Based on ${p.history.map((h) => `${esc(h.label)} (${fmtDate(h.date)}, ${h.lines} lines)`).join(' · ')}${p.not_on_form ? ` · ${p.not_on_form} past item(s) aren't on this round's list` : ''}</div>` : ''}
+      ${sug.length ? `<div><b>${sug.length}</b> lines · <b>${int(p.total_cases)}</b> cases · about <b>${money(p.value)}</b></div>
+        <details><summary class="small">Show the suggested lines</summary><div class="table-wrap" style="max-height:300px;overflow:auto"><table><thead><tr><th>Item</th><th class="num">Last order</th><th class="num">Suggested</th><th class="small">Past orders, newest first</th></tr></thead><tbody>
+        ${sug.map((l) => `<tr><td>${esc(l.name)} <span class="small muted">${esc(l.sku)}</span></td><td class="num">${l.last || ''}</td><td class="num"><b>${l.qty}</b> ${arrow(l.trend)}</td><td class="small muted">${l.history.join(', ')}</td></tr>`).join('')}</tbody></table></div></details>` : ''}
+      ${p.before_they_see_it.length ? `<div class="small"><b>Before ${esc(w.business_name)} can see this:</b> ${p.before_they_see_it.map(esc).join('; ')}.</div>` : `<div class="small muted">${esc(w.business_name)} sees this on their order form when they sign in, with a button to fill it in.</div>`}
+    </div>`;
+  }).catch((e) => { $('#sugprev', d).innerHTML = `<div class="notice bad">${esc(e.message)}</div>`; });
   const hmsg = (html, cls = 'bad') => { $('#hmsg', d).innerHTML = html ? `<div class="notice ${cls}">${html}</div>` : ''; };
   $('#hup', d).onclick = async () => {
     hmsg('');
