@@ -295,7 +295,7 @@ async function showOrders() {
   const sum = (k) => signed.reduce((a, o) => a + (Number(o[k]) || 0), 0);
   view.innerHTML = `
     <div class="row" style="margin-bottom:.5rem"><h1 style="margin:0">${esc(round.name)} — wholesaler orders</h1>${badge(round.status)}<span class="spacer"></span>
-      <button id="edi850">Upload EDI 850</button> <button id="x-inv" class="owner-only">Excel: invoice register</button></div>
+      <button id="edi850">Upload EDI 850</button> <button id="qb" class="owner-only primary">QuickBooks CSV</button> <button id="x-inv" class="owner-only">Excel: invoice register</button></div>
     <p class="muted" style="margin:.2rem 0 1rem">Each wholesaler's order from signed PO to final confirmation and invoice. Add shipping in the Shipping column — it's added to the invoice.</p>
     <div class="kpis" style="margin-bottom:1rem">
       <div class="kpi"><div class="label">Signed POs</div><div class="value">${signed.length}</div></div>
@@ -327,6 +327,7 @@ async function showOrders() {
     ${missing.length ? `<div class="card" style="margin-top:1rem"><h3>No order yet from ${missing.length} wholesaler${missing.length > 1 ? 's' : ''}</h3><p class="small">${missing.map((m) => esc(m.business_name) + (m.email ? ` &lt;${esc(m.email)}&gt;` : '')).join(' · ')}</p></div>` : ''}`;
   $('#x-inv').onclick = () => download(`/api/admin/rounds/${ROUND_ID}/export/invoices.xlsx`).catch(fail);
   $('#edi850').onclick = () => edi850Dialog(round);
+  $('#qb') && ($('#qb').onclick = () => quickbooksDialog(round));
   const tb = $('#ot tbody');
   tb.addEventListener('change', async (e) => {
     const el = e.target.closest('[data-f]'); if (!el) return;
@@ -671,6 +672,34 @@ function staffCredentials(name, username, password) {
   $('#copy', d).onclick = () => navigator.clipboard.writeText(msg).then(() => toast('Copied')).catch(() => toast('Select the text and copy it', true));
 }
 
+// QuickBooks Online invoice import file
+async function quickbooksDialog(round) {
+  let st; try { st = await api('/api/admin/quickbooks/status'); } catch (e) { return fail(e); }
+  const d = dialog(`<div class="dlg-head"><h2>Send invoices to QuickBooks Online</h2></div><div class="dlg-body stack">
+    <div class="notice ${st.waiting ? 'info' : ''}"><b>${st.waiting} invoice${st.waiting === 1 ? '' : 's'}</b> not yet sent to QuickBooks${st.last_export ? ` · last download ${fmtDateTime(st.last_export)}` : ''}.</div>
+    <ol class="small" style="margin:0;padding-left:1.2rem;line-height:1.6">
+      <li>Click <b>Download new invoices</b>. You get a CSV of every issued invoice not sent before (up to 100 at a time; download again for more).</li>
+      <li>In QuickBooks Online: <b>Settings ⚙ → Import data → Invoices</b>, then upload the file.</li>
+      <li>Tick <b>Add new customers</b> and <b>Add new products/services</b> the first time, so new wholesalers and items are created.</li>
+      <li>The columns match automatically. Click through and import. Shipping comes in as a "${esc(COMPANY.qb_shipping_item || 'Shipping')}" line.</li>
+    </ol>
+    <p class="small muted" style="margin:0">Invoice numbers are your app numbers (e.g. INV-1001). If QuickBooks renumbers them, turn on <b>Custom transaction numbers</b> under Account and settings → Sales. Invoices dated in the future can't be imported.</p>
+    <details class="small"><summary>Download again</summary><p>Already imported and need the file again? This doesn't change what's marked as sent.</p>
+      <a class="btn small" href="/api/admin/quickbooks/invoices.csv?all=1&round=${round.id}">All invoices for ${esc(round.name)}</a></details>
+  </div><div class="dlg-foot"><button data-close>Close</button><button class="primary" id="qbdl" ${st.waiting ? '' : 'disabled'}>Download new invoices</button></div>`);
+  $('#qbdl', d).onclick = async () => {
+    try {
+      const r = await fetch('/api/admin/quickbooks/invoices.csv', { credentials: 'same-origin', headers: { 'X-Requested-With': 'portal' } });
+      if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || 'Download failed');
+      const n = r.headers.get('X-Invoices'), left = Number(r.headers.get('X-Remaining') || 0);
+      const blob = await r.blob(); const a = document.createElement('a');
+      a.href = URL.createObjectURL(blob); a.download = `quickbooks-invoices-${new Date().toISOString().slice(0, 10)}.csv`; document.body.appendChild(a); a.click();
+      setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+      d.close(); toast(`Downloaded ${n} invoice${n === '1' ? '' : 's'}${left ? ` — ${left} more: download again` : ''}`);
+    } catch (e) { fail(e); }
+  };
+}
+
 // load a customer's EDI 850 into this round
 async function edi850Dialog(round) {
   let ws; try { ws = await api('/api/admin/wholesalers'); } catch (e) { return fail(e); }
@@ -751,6 +780,14 @@ async function showSettings() {
           <label class="field">Mode<select name="edi_test"><option value="0" ${s.edi_test !== '1' ? 'selected' : ''}>Production (P)</option><option value="1" ${s.edi_test === '1' ? 'selected' : ''}>Test (T)</option></select></label>
           ${f('next_edi_control', 'Next interchange control number', 'number')}
         </div></div>
+      <div class="card"><h2>QuickBooks Online</h2><div class="form-grid">
+        <label class="field">Product/Service name on QuickBooks invoices<select name="qb_item_name">
+          <option value="name" ${s.qb_item_name !== 'sku' && s.qb_item_name !== 'sku_name' ? 'selected' : ''}>Item name (e.g. All Gold Apricot Smooth 450g)</option>
+          <option value="sku" ${s.qb_item_name === 'sku' ? 'selected' : ''}>Item number (e.g. 113675)</option>
+          <option value="sku_name" ${s.qb_item_name === 'sku_name' ? 'selected' : ''}>Number and name (e.g. 113675 All Gold Apricot…)</option></select>
+          <span class="small muted">Match how products are named in your QuickBooks, so imports don't create duplicates.</span></label>
+        ${f('qb_shipping_item', 'QuickBooks product/service for shipping')}
+      </div></div>
       <div class="card"><h2>Portal message</h2><p class="small muted">Shown at the top of every wholesaler's home page (optional).</p><textarea name="portal_notice" rows="2">${esc(s.portal_notice)}</textarea></div>
       <div><button class="primary">Save settings</button></div>
     </form>`;

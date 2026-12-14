@@ -627,6 +627,57 @@ app.post('/api/admin/edi/850', requireAdmin, express.raw({ type: '*/*', limit: '
   res.json({ customer: w.business_name, po_number: po.po_number, order_id: o.id, ...m, was_signed: existing && existing.status === 'signed' });
 }));
 
+// ---------------- QuickBooks Online: invoice import CSV ----------------
+// Settings → Import data → Invoices in QuickBooks Online. One row per invoice line; shipping is its own line.
+// QuickBooks takes up to 100 invoices and 1,000 rows per file, so a download holds at most that and marks
+// those invoices as exported; download again for the next batch.
+const csvCell = (v) => { const t = String(v ?? ''); return /[",\n\r]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+const usDate = (iso) => { const t = String(iso || '').slice(0, 10); return /^\d{4}-\d{2}-\d{2}$/.test(t) ? `${t.slice(5, 7)}/${t.slice(8, 10)}/${t.slice(0, 4)}` : ''; };
+function quickbooksRows(o) {
+  const doc = orderDoc(o.id);
+  const s = getSettings();
+  const lines = doc.lines.filter((l) => (l.final_qty || 0) > 0);
+  const itemName = (l) => l.qb_item || (s.qb_item_name === 'sku' ? l.sku : s.qb_item_name === 'sku_name' ? `${l.sku} ${l.name}` : l.name);
+  const memo = [o.customer_ref ? `Customer PO ${o.customer_ref}` : '', o.po_number ? `Our PO ${o.po_number}` : '', doc.round.name].filter(Boolean).join(' · ');
+  const base = [o.invoice_number, doc.wholesaler.business_name, usDate(o.invoice_date), usDate(o.invoice_due || o.invoice_date), '', memo];
+  const rows = lines.map((l) => [...base, itemName(l), `Item ${l.sku}${l.uom ? ' · ' + l.uom : ''}${l.bb_date ? ' · best before ' + usDate(l.bb_date) : ''}`,
+    l.final_qty, round2(l.final_price).toFixed(2), round2(l.final_qty * l.final_price).toFixed(2)]);
+  if (doc.totals.shipping) rows.push([...base, s.qb_shipping_item || 'Shipping', 'Shipping', 1, round2(doc.totals.shipping).toFixed(2), round2(doc.totals.shipping).toFixed(2)]);
+  return rows;
+}
+app.get('/api/admin/quickbooks/status', requireOwner, (req, res) => {
+  const c = db.prepare("SELECT COUNT(*) n FROM orders WHERE status = 'invoiced' AND qb_exported_at IS NULL").get().n;
+  const last = db.prepare("SELECT MAX(qb_exported_at) d FROM orders").get().d;
+  res.json({ waiting: c, last_export: last });
+});
+app.get('/api/admin/quickbooks/invoices.csv', requireOwner, wrap((req, res) => {
+  const again = req.query.all === '1';
+  const where = again ? "status = 'invoiced'" + (req.query.round ? ' AND round_id = ?' : '') : "status = 'invoiced' AND qb_exported_at IS NULL";
+  const orders = db.prepare(`SELECT * FROM orders WHERE ${where} ORDER BY invoice_date, invoice_number`).all(...(again && req.query.round ? [req.query.round] : []));
+  if (!orders.length) throw new HttpError(400, again ? 'No invoices to export.' : 'No new invoices since the last QuickBooks export.');
+  const header = ['InvoiceNo', 'Customer', 'InvoiceDate', 'DueDate', 'Terms', 'Memo', 'Item(Product/Service)', 'ItemDescription', 'ItemQuantity', 'ItemRate', 'ItemAmount'];
+  const out = []; const used = [];
+  for (const o of orders) {
+    const rows = quickbooksRows(o);
+    if (used.length >= 100 || out.length + rows.length > 999) break;
+    out.push(...rows); used.push(o.id);
+  }
+  if (!again) {
+    const mark = db.prepare("UPDATE orders SET qb_exported_at = datetime('now') WHERE id = ?");
+    db.transaction(() => used.forEach((id) => mark.run(id)))();
+    log(`QuickBooks CSV downloaded: ${used.length} invoice(s)`, {});
+  }
+  const left = orders.length - used.length;
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="quickbooks-invoices-${today()}.csv"`);
+  res.setHeader('X-Invoices', String(used.length)); res.setHeader('X-Remaining', String(left));
+  res.send('﻿' + [header, ...out].map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n');
+}));
+app.post('/api/admin/quickbooks/reset/:orderId', requireOwner, wrap((req, res) => {
+  db.prepare('UPDATE orders SET qb_exported_at = NULL WHERE id = ?').run(req.params.orderId);
+  res.json({ ok: true });
+}));
+
 // ---------------- wholesaler API ----------------
 app.get('/api/my/rounds', requireUser, (req, res) => {
   const rows = db.prepare(`SELECT r.*, o.id AS order_id, o.status AS order_status, o.po_number, o.invoice_number,

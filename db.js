@@ -178,7 +178,9 @@ addColumn('users', 'terms_ip', 'TEXT');
 addColumn('users', 'created_by', 'INTEGER');
 addColumn('users', 'edi_id', 'TEXT');          // their EDI interchange ID (ISA06 on files they send)
 addColumn('users', 'edi_qualifier', "TEXT NOT NULL DEFAULT 'ZZ'");
-addColumn('orders', 'edi_ref', 'TEXT');          // where an order came from EDI: interchange + PO
+addColumn('orders', 'edi_ref', 'TEXT');
+addColumn('orders', 'qb_exported_at', 'TEXT');   // when the invoice went into a QuickBooks CSV
+addColumn('round_items', 'qb_item', 'TEXT');     // QuickBooks product/service name, if different          // where an order came from EDI: interchange + PO
 addColumn('sessions', 'location_ok', 'INTEGER NOT NULL DEFAULT 1');
 // uploads by staff wait for the owner
 addColumn('documents', 'status', "TEXT NOT NULL DEFAULT 'approved'");   // pending | approved | rejected
@@ -287,6 +289,8 @@ const DEFAULT_SETTINGS = {
   edi_id: '',
   edi_qualifier: 'ZZ',
   edi_test: '0',
+  qb_item_name: 'name',          // what to use as the QuickBooks product/service: name | sku | sku_name
+  qb_shipping_item: 'Shipping',
   next_edi_control: '1',
   default_location_radius: '50',
   portal_notice: '',

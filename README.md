@@ -126,3 +126,11 @@ Orders can come in as EDI without an EDI provider: files are exchanged through t
 
 Set your EDI ID, qualifier and test/production mode in **Settings → EDI**, and each customer's EDI ID in their
 details. Customers find the layout and a sample 850 under **EDI help** on the order form.
+
+## QuickBooks Online
+
+**Wholesaler orders & invoices → QuickBooks CSV** downloads every issued invoice not sent before, in QuickBooks
+Online's invoice import layout (InvoiceNo, Customer, InvoiceDate, DueDate, Memo, Item(Product/Service),
+ItemDescription, ItemQuantity, ItemRate, ItemAmount; shipping as its own line; no sales tax). Import it under
+**Settings → Import data → Invoices**. Up to 100 invoices per file; download again for the next batch.
+Choose how products are named (item name, number, or both) and the shipping product in **Settings → QuickBooks Online**.
