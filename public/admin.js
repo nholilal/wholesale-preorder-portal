@@ -233,7 +233,7 @@ function consRow(r) {
   return `<tr data-sku="${esc(r.sku)}" class="${r.total_ordered ? '' : 'muted'}">
     <td class="small">${esc(r.sku)}</td>
     <td>${esc(r.name)}<div class="small muted">${esc(r.uom)}${r.flag_note ? ' · <span class="badge flag">may be discontinued</span>' : ''}</div></td>
-    <td>${inp('price', r.price, 'number', 'n').replace('step="1"', 'step="0.01"')}</td>
+    <td>${inp('price', r.price, 'number', 'n').replace('step="1"', 'step="0.01"' + (OWNER ? '' : ' disabled title="Only the owner can change prices"'))}</td>
     ${o.map((x) => { const p = r.per[x.id]; return `<td class="num">${p ? int(p.qty) + (p.final != null && p.final !== p.qty ? ` <span class="small diff-neg">→${p.final}</span>` : '') : ''}</td>`; }).join('')}
     <td class="num"><b>${r.total_ordered ? int(r.total_ordered) : ''}</b></td>
     <td><input class="cell n" data-f="qty_to_order" type="number" min="0" step="1" value="${r.qty_to_order ?? ''}" placeholder="${r.total_ordered || ''}"></td>

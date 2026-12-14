@@ -1039,6 +1039,7 @@ const ITEM_FIELDS = { price: 'num', expected_arrival: 'str', supplier_status: 's
 
 app.put('/api/admin/rounds/:id/items/:sku', requireAdmin, wrap((req, res) => {
   const r = getRound(req.params.id);
+  if ('price' in (req.body || {}) && !isOwner(req)) throw new HttpError(403, 'Only the owner can change prices');
   const sets = [], vals = [];
   for (const [k, v] of Object.entries(req.body || {})) {
     const t = ITEM_FIELDS[k]; if (!t) continue;
@@ -1051,7 +1052,13 @@ app.put('/api/admin/rounds/:id/items/:sku', requireAdmin, wrap((req, res) => {
     sets.push(`${k} = ?`); vals.push(val);
   }
   if (!sets.length) return res.json({ ok: true });
+  const before = db.prepare('SELECT price, name FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, req.params.sku);
   db.prepare(`UPDATE round_items SET ${sets.join(', ')} WHERE round_id = ? AND sku = ?`).run(...vals, r.id, req.params.sku);
+  if ('price' in req.body && before && round2(req.body.price) !== before.price) {
+    // unsigned orders follow the new price; signed POs keep the price they signed for
+    db.prepare(`UPDATE order_lines SET unit_price = ? WHERE sku = ? AND order_id IN (SELECT id FROM orders WHERE round_id = ? AND status = 'draft')`).run(round2(req.body.price), req.params.sku, r.id);
+    log(`Price changed for ${before.name}: ${before.price} → ${round2(req.body.price)}`, { round_id: r.id });
+  }
   res.json(db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, req.params.sku));
 }));
 
