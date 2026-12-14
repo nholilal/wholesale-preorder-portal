@@ -40,6 +40,10 @@
       <tbody>${d.lines.map((l) => `<tr><td>${esc(l.sku)}</td><td>${esc(l.name)}${l.flag_note ? ' <span class="badge flag">May not be in final loading</span>' : ''}</td><td>${esc(l.uom)}</td><td class="num">${int(l.qty)}</td><td class="num">${int(l.units)}</td><td class="num">${money(l.unit_price)}</td><td class="num">${money(l.line_total)}</td></tr>`).join('')}</tbody></table>
       <table class="totals"><tr><td>Total cases</td><td class="num">${int(t.cases)}</td></tr><tr><td>Total units</td><td class="num">${int(t.units)}</td></tr>
         <tr class="grand"><td>Estimated total</td><td class="num">${money(t.po_total)}</td></tr></table>
+      ${(d.requests || []).length ? `<h3 style="margin-top:1rem">Requested products (not yet confirmed)</h3>
+        <p class="small muted">Items you asked us to source. They are not priced or included in the totals above. When we confirm one, we add it to this order at our confirmed price and case size.</p>
+        <table><thead><tr><th>Product requested</th><th>Units per case</th><th class="num">Cases</th><th>Notes</th></tr></thead>
+        <tbody>${d.requests.map((r) => `<tr><td>${esc(r.description)}</td><td>${esc(r.pack || '')}</td><td class="num">${int(r.qty)}</td><td>${esc(r.note || '')}</td></tr>`).join('')}</tbody></table>` : ''}
       <p class="small muted">Estimated total excludes shipping${c.tax_rate ? ' and ' + esc(c.tax_label || 'tax') : ''}. Final prices and quantities are confirmed on your Final Order Confirmation and invoice.</p>
       ${o.wholesaler_notes ? `<p class="small"><b>Customer notes:</b> ${esc(o.wholesaler_notes)}</p>` : ''}
       <h3 style="margin-top:1.5rem">Terms and conditions</h3>

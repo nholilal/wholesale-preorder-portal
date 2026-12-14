@@ -179,7 +179,28 @@ addColumn('users', 'created_by', 'INTEGER');
 addColumn('users', 'edi_id', 'TEXT');          // their EDI interchange ID (ISA06 on files they send)
 addColumn('users', 'edi_qualifier', "TEXT NOT NULL DEFAULT 'ZZ'");
 addColumn('orders', 'edi_ref', 'TEXT');
-addColumn('orders', 'qb_exported_at', 'TEXT');   // when the invoice went into a QuickBooks CSV
+addColumn('orders', 'qb_exported_at', 'TEXT');
+addColumn('round_items', 'category', 'TEXT');      // e.g. Sauces & condiments (for filtering later)
+addColumn('round_items', 'country', 'TEXT');       // country of origin, e.g. South Africa
+db.exec(`
+CREATE TABLE IF NOT EXISTS product_requests (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  round_id INTEGER NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  description TEXT NOT NULL,
+  pack TEXT,                 -- units per case, as the customer describes it
+  qty INTEGER NOT NULL,      -- cases wanted
+  note TEXT,
+  status TEXT NOT NULL DEFAULT 'pending',  -- pending | confirmed | declined
+  sku TEXT,                  -- the product it became / was matched to
+  reply TEXT,                -- note back to the customer
+  created_at TEXT NOT NULL DEFAULT (datetime('now')),
+  resolved_at TEXT,
+  resolved_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS product_requests_round ON product_requests(round_id, status);
+`);   // when the invoice went into a QuickBooks CSV
 addColumn('round_items', 'qb_item', 'TEXT');     // QuickBooks product/service name, if different          // where an order came from EDI: interchange + PO
 addColumn('sessions', 'location_ok', 'INTEGER NOT NULL DEFAULT 1');
 // uploads by staff wait for the owner
@@ -394,16 +415,18 @@ function seedDemo(password) {
 }
 
 function insertRoundItems(roundId, products, { replace = false } = {}) {
-  const ins = db.prepare(`INSERT INTO round_items (round_id, sku, name, pack, uom, price, flag_note, sort)
-    VALUES (@round_id, @sku, @name, @pack, @uom, @price, @flag_note, @sort)
+  const ins = db.prepare(`INSERT INTO round_items (round_id, sku, name, pack, uom, price, flag_note, sort, category, country)
+    VALUES (@round_id, @sku, @name, @pack, @uom, @price, @flag_note, @sort, @category, @country)
     ON CONFLICT(round_id, sku) DO UPDATE SET name=excluded.name, pack=excluded.pack, uom=excluded.uom,
+      category=COALESCE(excluded.category, round_items.category), country=COALESCE(excluded.country, round_items.country),
       price=CASE WHEN @has_price = 1 THEN excluded.price ELSE round_items.price END, flag_note=excluded.flag_note, sort=excluded.sort, active=1`);
   return db.transaction(() => {
     if (replace) db.prepare('UPDATE round_items SET active = 0 WHERE round_id = ?').run(roundId);
     let i = 0;
     for (const p of products) {
       ins.run({ round_id: roundId, sku: String(p.sku), name: p.name, pack: p.pack ?? '', uom: p.uom ?? '',
-        price: p.price == null ? 0 : Number(p.price) || 0, has_price: p.price == null ? 0 : 1, flag_note: p.note || p.flag_note || '', sort: i++ });
+        price: p.price == null ? 0 : Number(p.price) || 0, has_price: p.price == null ? 0 : 1, flag_note: p.note || p.flag_note || '', sort: i++,
+        category: p.category || null, country: p.country || null });
     }
     return i;
   })();

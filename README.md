@@ -134,3 +134,14 @@ Online's invoice import layout (InvoiceNo, Customer, InvoiceDate, DueDate, Memo,
 ItemDescription, ItemQuantity, ItemRate, ItemAmount; shipping as its own line; no sales tax). Import it under
 **Settings → Import data → Invoices**. Up to 100 invoices per file; download again for the next batch.
 Choose how products are named (item name, number, or both) and the shipping product in **Settings → QuickBooks Online**.
+
+## Product requests, categories and countries
+
+- **Customers request products** at the bottom of their order form: description (brand, name, size), units per case if
+  known, cases wanted and a note. Pending requests appear on their PO as "not yet confirmed" (not priced or totalled).
+- **Your team reviews them** from **Consolidated order → Review requests**: confirm with the correct product code, name,
+  case size, unit of measure, price (owner only), category and country. A new code adds the product to the round's list
+  for everyone; an existing code just adds the cases. Or decline with a note the customer sees.
+- **Category and country** are stored on every product. Edit them by clicking a product name on the consolidated order,
+  or in bulk by adding **Category** and **Country** columns to your Excel form and using **Import products**. They carry
+  into new rounds and give customers category/country filters on the order form once filled in.

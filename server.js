@@ -198,6 +198,11 @@ function previousQtys(roundId, userId) {
 
 // Everything needed to render a PO, a confirmation, or an invoice
 function orderDoc(orderId) {
+  const doc = orderDocBase(orderId);
+  doc.requests = db.prepare("SELECT description, pack, qty, note, status, reply FROM product_requests WHERE order_id = ? AND status = 'pending' ORDER BY id").all(orderId);
+  return doc;
+}
+function orderDocBase(orderId) {
   const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(orderId);
   if (!o) throw new HttpError(404, 'Order not found');
   const round = getRound(o.round_id);
@@ -708,6 +713,102 @@ app.post('/api/admin/quickbooks/reset/:orderId', requireOwner, wrap((req, res) =
   res.json({ ok: true });
 }));
 
+// ---------------- product requests (customers ask for items not on the list) ----------------
+function unsignIfSigned(o, userId, roundId, why) {
+  if (o.status !== 'signed') return false;
+  db.prepare("UPDATE orders SET status='draft', signed_at=NULL, signature=NULL, updated_at=datetime('now') WHERE id = ?").run(o.id);
+  log(`${why} — signature cleared`, { user_id: userId, order_id: o.id, round_id: roundId });
+  return true;
+}
+app.post('/api/my/rounds/:id/requests', requireUser, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const existing = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, req.user.id);
+  if (!isEditable(round, existing)) throw new HttpError(400, 'This order can no longer be changed.');
+  const b = req.body || {};
+  const description = String(b.description || '').trim();
+  if (description.length < 3) throw new HttpError(400, 'Describe the product: brand, name and size, e.g. "Mrs Balls Chutney Original 470g".');
+  const qty = parseInt(b.qty, 10);
+  if (!(qty > 0 && qty <= 10000)) throw new HttpError(400, 'Enter how many cases you want.');
+  if (db.prepare("SELECT COUNT(*) n FROM product_requests WHERE user_id = ? AND round_id = ? AND status = 'pending'").get(req.user.id, round.id).n >= 50) throw new HttpError(400, 'You have 50 requests waiting already. Please contact us.');
+  const o = existing || getOrCreateOrder(round.id, req.user.id);
+  const id = db.prepare('INSERT INTO product_requests (round_id, order_id, user_id, description, pack, qty, note) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(round.id, o.id, req.user.id, description.slice(0, 200), strOrNull(String(b.pack || '').slice(0, 40)), qty, strOrNull(String(b.note || '').slice(0, 300))).lastInsertRowid;
+  const unsigned = unsignIfSigned(o, req.user.id, round.id, 'Product requested after signing');
+  log(`Product requested by ${req.user.business_name}: "${description}" × ${qty} cases`, { user_id: req.user.id, order_id: o.id, round_id: round.id });
+  res.json({ id, unsigned });
+}));
+app.delete('/api/my/requests/:id', requireUser, wrap((req, res) => {
+  const r = db.prepare("SELECT * FROM product_requests WHERE id = ? AND user_id = ?").get(req.params.id, req.user.id);
+  if (!r) throw new HttpError(404, 'Request not found');
+  if (r.status !== 'pending') throw new HttpError(400, 'We have already answered this request.');
+  const round = getRound(r.round_id); const o = db.prepare('SELECT * FROM orders WHERE id = ?').get(r.order_id);
+  if (!isEditable(round, o)) throw new HttpError(400, 'This order can no longer be changed.');
+  db.prepare('DELETE FROM product_requests WHERE id = ?').run(r.id);
+  res.json({ ok: true, unsigned: unsignIfSigned(o, req.user.id, round.id, 'Product request removed after signing') });
+}));
+
+app.get('/api/admin/rounds/:id/requests', requireAdmin, wrap((req, res) => {
+  const round = getRound(req.params.id);
+  const list = db.prepare(`SELECT r.*, u.business_name, o.status AS order_status, s.contact_name AS resolved_by_name
+    FROM product_requests r JOIN users u ON u.id = r.user_id JOIN orders o ON o.id = r.order_id LEFT JOIN users s ON s.id = r.resolved_by
+    WHERE r.round_id = ? ORDER BY r.status = 'pending' DESC, r.id DESC`).all(round.id);
+  const categories = db.prepare("SELECT DISTINCT category FROM round_items WHERE category IS NOT NULL AND category != '' ORDER BY category").all().map((x) => x.category);
+  const countries = db.prepare("SELECT DISTINCT country FROM round_items WHERE country IS NOT NULL AND country != '' ORDER BY country").all().map((x) => x.country);
+  res.json({ requests: list, pending: list.filter((r) => r.status === 'pending').length, categories, countries });
+}));
+
+// Confirm a request: either match an item already on the list, or add it as a new product.
+// The product joins the round's list (for everyone) and the customer's order gets the confirmed cases.
+app.post('/api/admin/requests/:id/confirm', requireAdmin, wrap((req, res) => {
+  const r = db.prepare('SELECT * FROM product_requests WHERE id = ?').get(req.params.id);
+  if (!r) throw new HttpError(404, 'Request not found');
+  if (r.status !== 'pending') throw new HttpError(400, 'This request has already been answered.');
+  const round = getRound(r.round_id);
+  const b = req.body || {};
+  const sku = normSku(b.sku);
+  if (!sku || !/^[\w.-]{1,40}$/.test(sku)) throw new HttpError(400, 'Enter the product code (item number).');
+  const qty = parseInt(b.qty, 10);
+  if (!(qty >= 0 && qty <= 10000)) throw new HttpError(400, 'Enter the number of cases.');
+  const existing = db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(round.id, sku);
+  let added = false;
+  db.transaction(() => {
+    if (!existing || !existing.active) {
+      if (!strOrNull(b.name)) throw new HttpError(400, 'Enter the product name.');
+      const sort = (db.prepare('SELECT MAX(sort) m FROM round_items WHERE round_id = ?').get(round.id).m ?? -1) + 1;
+      const price = isOwner(req) && Number(b.price) > 0 ? round2(b.price) : (existing ? existing.price : 0);
+      insertRoundItems(round.id, [{ sku, name: b.name.trim(), pack: strOrNull(b.pack) || '', uom: strOrNull(b.uom) || '', price, category: strOrNull(b.category), country: strOrNull(b.country) }]);
+      db.prepare('UPDATE round_items SET sort = ? WHERE round_id = ? AND sku = ?').run(sort, round.id, sku);
+      added = true;
+    } else {
+      const sets = []; const vals = [];
+      for (const k of ['category', 'country']) if (strOrNull(b[k]) && !existing[k]) { sets.push(`${k} = ?`); vals.push(strOrNull(b[k])); }
+      if (sets.length) db.prepare(`UPDATE round_items SET ${sets.join(', ')} WHERE round_id = ? AND sku = ?`).run(...vals, round.id, sku);
+    }
+    const item = db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(round.id, sku);
+    if (qty > 0) {
+      const cur = db.prepare('SELECT qty FROM order_lines WHERE order_id = ? AND sku = ?').get(r.order_id, sku);
+      db.prepare(`INSERT INTO order_lines (order_id, sku, qty, unit_price) VALUES (?, ?, ?, ?)
+        ON CONFLICT(order_id, sku) DO UPDATE SET qty = ?, unit_price = excluded.unit_price`).run(r.order_id, sku, qty + (cur ? cur.qty : 0), item.price, qty + (cur ? cur.qty : 0));
+    }
+    db.prepare("UPDATE product_requests SET status = 'confirmed', sku = ?, qty = ?, reply = ?, resolved_at = datetime('now'), resolved_by = ? WHERE id = ?")
+      .run(sku, qty, strOrNull(b.reply), req.user.id, r.id);
+    db.prepare("UPDATE orders SET updated_at = datetime('now') WHERE id = ?").run(r.order_id);
+  })();
+  const item = db.prepare('SELECT name, price FROM round_items WHERE round_id = ? AND sku = ?').get(round.id, sku);
+  const w = db.prepare('SELECT business_name FROM users WHERE id = ?').get(r.user_id);
+  log(`Product request "${r.description}" from ${w.business_name} confirmed as ${sku} ${item.name} × ${qty}${added ? ' (added to the product list)' : ''} by ${req.user.contact_name || req.user.username}`, { user_id: r.user_id, order_id: r.order_id, round_id: round.id });
+  res.json({ ok: true, added, sku, price: item.price, needs_price: !(item.price > 0) });
+}));
+app.post('/api/admin/requests/:id/decline', requireAdmin, wrap((req, res) => {
+  const r = db.prepare("SELECT * FROM product_requests WHERE id = ? AND status = 'pending'").get(req.params.id);
+  if (!r) throw new HttpError(404, 'Request not found or already answered');
+  const reply = strOrNull((req.body || {}).reply);
+  if (!reply) throw new HttpError(400, 'Tell the customer why, e.g. "We can\'t source this item this round."');
+  db.prepare("UPDATE product_requests SET status = 'declined', reply = ?, resolved_at = datetime('now'), resolved_by = ? WHERE id = ?").run(reply, req.user.id, r.id);
+  log(`Product request "${r.description}" declined: ${reply}`, { user_id: r.user_id, order_id: r.order_id, round_id: r.round_id });
+  res.json({ ok: true });
+}));
+
 // ---------------- wholesaler API ----------------
 app.get('/api/my/rounds', requireUser, (req, res) => {
   const rows = db.prepare(`SELECT r.*, o.id AS order_id, o.status AS order_status, o.po_number, o.invoice_number,
@@ -722,7 +823,7 @@ app.get('/api/my/rounds/:id', requireUser, wrap((req, res) => {
   const round = getRound(req.params.id);
   if (round.status === 'draft' && req.user.role !== 'admin') throw new HttpError(404, 'Order round not found');
   const o = db.prepare('SELECT * FROM orders WHERE round_id = ? AND user_id = ?').get(round.id, req.user.id);
-  const items = db.prepare(`SELECT sku, name, pack, uom, price, flag_note, COALESCE(expected_arrival, ?) AS expected_arrival
+  const items = db.prepare(`SELECT sku, name, pack, uom, price, flag_note, category, country, COALESCE(expected_arrival, ?) AS expected_arrival
     FROM round_items WHERE round_id = ? AND active = 1 ORDER BY sort`).all(round.expected_arrival, round.id);
   const lines = {};
   if (o) for (const l of db.prepare('SELECT sku, qty FROM order_lines WHERE order_id = ?').all(o.id)) lines[l.sku] = l.qty;
@@ -733,7 +834,8 @@ app.get('/api/my/rounds/:id', requireUser, wrap((req, res) => {
   const sugAll = suggestionsFrom(history);
   const suggestions = {}; const notOnForm = [];
   for (const [sku, v] of Object.entries(sugAll)) { if (onForm.has(sku)) suggestions[sku] = v; else if (v.qty) notOnForm.push(sku); }
-  res.json({ round, order: o || null, items, lines, previous, suggestions,
+  const requests = o ? db.prepare('SELECT id, description, pack, qty, note, status, sku, reply, created_at FROM product_requests WHERE order_id = ? ORDER BY id').all(o.id) : [];
+  res.json({ round, order: o || null, items, lines, previous, suggestions, requests,
     history: history.slice(0, SUGGEST_ORDERS).map((h) => ({ date: h.date, label: h.label })), not_on_form: notOnForm.length,
     editable: isEditable(round, o) });
 }));
@@ -983,8 +1085,8 @@ app.post('/api/admin/rounds', requireOwner, wrap((req, res) => {
   const id = db.prepare('INSERT INTO rounds (name, due_date, expected_arrival, notes) VALUES (?, ?, ?, ?)')
     .run(b.name, strOrNull(b.due_date), strOrNull(b.expected_arrival), strOrNull(b.notes)).lastInsertRowid;
   if (b.copy_from) { // copy catalogue from an earlier round
-    db.prepare(`INSERT INTO round_items (round_id, sku, name, pack, uom, price, flag_note, sort, active)
-      SELECT ?, sku, name, pack, uom, price, flag_note, sort, active FROM round_items WHERE round_id = ? AND active = 1`).run(id, b.copy_from);
+    db.prepare(`INSERT INTO round_items (round_id, sku, name, pack, uom, price, flag_note, sort, active, category, country, qb_item)
+      SELECT ?, sku, name, pack, uom, price, flag_note, sort, active, category, country, qb_item FROM round_items WHERE round_id = ? AND active = 1`).run(id, b.copy_from);
   }
   log(`Order round created: ${b.name}`, { round_id: id });
   res.json({ id });
@@ -1030,7 +1132,7 @@ app.post('/api/admin/rounds/:id/items', requireAdmin, wrap((req, res) => {
   const exists = db.prepare('SELECT active FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, sku);
   if (exists && exists.active) throw new HttpError(400, `Item ${sku} is already on this list`);
   const sort = (db.prepare('SELECT MAX(sort) m FROM round_items WHERE round_id = ?').get(r.id).m ?? -1) + 1;
-  insertRoundItems(r.id, [{ sku, name: b.name.trim(), pack: strOrNull(b.pack) || '', uom: strOrNull(b.uom) || '', price: Number(b.price) > 0 ? round2(b.price) : 0, note: strOrNull(b.note) || '' }]);
+  insertRoundItems(r.id, [{ sku, name: b.name.trim(), pack: strOrNull(b.pack) || '', uom: strOrNull(b.uom) || '', price: isOwner(req) && Number(b.price) > 0 ? round2(b.price) : 0, note: strOrNull(b.note) || '', category: strOrNull(b.category), country: strOrNull(b.country) }]);
   db.prepare('UPDATE round_items SET sort = ? WHERE round_id = ? AND sku = ?').run(sort, r.id, sku);
   log(`Item added to "${r.name}" by ${req.user.contact_name || req.user.username}: ${sku} ${b.name.trim()}`, { round_id: r.id });
   res.json({ ok: true });
@@ -1116,7 +1218,8 @@ function suggest(it, total, diff) {
 app.get('/api/admin/rounds/:id/consolidation', requireAdmin, wrap((req, res) => res.json(consolidation(req.params.id))));
 
 const ITEM_FIELDS = { price: 'num', expected_arrival: 'str', supplier_status: 'status', qty_to_order: 'int', ordered_date: 'str',
-  qty_received: 'int', source: 'str', received_date: 'str', bb_date: 'str', action: 'str', action_notes: 'str', resolved: 'bool', flag_note: 'str', active: 'bool' };
+  qty_received: 'int', source: 'str', received_date: 'str', bb_date: 'str', action: 'str', action_notes: 'str', resolved: 'bool', flag_note: 'str', active: 'bool',
+  name: 'str', pack: 'str', uom: 'str', category: 'str', country: 'str' };
 
 app.put('/api/admin/rounds/:id/items/:sku', requireAdmin, wrap((req, res) => {
   const r = getRound(req.params.id);
@@ -1396,9 +1499,11 @@ async function parseTemplate(buf) {
             else if (t.startsWith('unit of measure')) map.uom = cn;
             else if (t.includes('cost') || t.includes('price')) { map.price = cn; map.priceName = cellTxt(val).trim(); }
             else if (t === 'order' || t === 'qty' || t === 'quantity') map.order = cn;
+            else if (t === 'category' || t === 'department' || t === 'product category') map.category = cn;
+            else if (t === 'country' || t === 'country of origin' || t === 'origin') map.country = cn;
           });
           if (map.sku && map.name) {
-            headerRow = rn; cols = map; maxKnown = Math.max(...['sku', 'name', 'pack', 'uom', 'price', 'order'].map((k) => map[k] || 0));
+            headerRow = rn; cols = map; maxKnown = Math.max(...['sku', 'name', 'pack', 'uom', 'price', 'order', 'category', 'country'].map((k) => map[k] || 0));
             if (map.price) priceSource = `"${map.priceName}" column`;
             notes.push(...pre);
           } else if (pre.length < 50) { const t = v.map(cellTxt).filter(Boolean).join(' ').trim(); if (t) pre.push(t); }
@@ -1409,7 +1514,8 @@ async function parseTemplate(buf) {
         let note = '';
         for (let c = maxKnown + 1; c <= maxKnown + 6; c++) { const t = cellTxt(v[c]).trim(); if (t.length > 12 && isNaN(Number(t))) { note = t; break; } }
         rows.push({ sku, name: nm, pack: cols.pack ? cellTxt(v[cols.pack]).trim() : '', uom: cols.uom ? cellTxt(v[cols.uom]).trim() : '',
-          price: cols.price ? round2(cellNum(v[cols.price])) : null, note, order: cols.order ? Math.max(0, Math.round(cellNum(v[cols.order]))) : 0 });
+          price: cols.price ? round2(cellNum(v[cols.price])) : null, note, order: cols.order ? Math.max(0, Math.round(cellNum(v[cols.order]))) : 0,
+          category: cols.category ? cellTxt(v[cols.category]).trim() || null : null, country: cols.country ? cellTxt(v[cols.country]).trim() || null : null });
       } };
     }
     // The order form often has no price column. Then take the case price from another sheet that has

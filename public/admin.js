@@ -143,6 +143,7 @@ async function showConsolidation() {
     <p class="muted" style="margin:.2rem 0 1rem">All signed wholesaler orders added together. Work left to right: confirm what's ordered with the supplier, record what was received (from the supplier or bought by you), check the difference and choose an action, then allocate to wholesalers.</p>
     ${round.status === 'open' ? `<div class="notice" style="margin-bottom:.75rem">This round is still open, so wholesalers can still change their orders. Close it on the Order rounds tab before you place the supplier order.</div>` : ''}
     ${drafts.length ? `<div class="notice" style="margin-bottom:.75rem"><b>${drafts.length} order${drafts.length > 1 ? 's are' : ' is'} not signed</b> and not included: ${drafts.map((x) => esc(x.business_name) + ` (${x.cases} cases)`).join(', ')}.</div>` : ''}
+    <div id="req-banner"></div>
     <div class="kpis" style="margin-bottom:1rem">
       <div class="kpi"><div class="label">Signed orders</div><div class="value">${orders.length}</div></div>
       <div class="kpi"><div class="label">Products ordered</div><div class="value">${int(withQty.length)}</div></div>
@@ -176,6 +177,12 @@ async function showConsolidation() {
       </tr></thead><tbody></tbody></table>
     </div>`;
   const tbody = $('#ct tbody');
+  api(`/api/admin/rounds/${ROUND_ID}/requests`).then((rq) => {
+    if (!rq.requests.length) return;
+    $('#req-banner').innerHTML = `<div class="notice ${rq.pending ? '' : 'info'}" style="margin-bottom:.75rem"><b>${rq.pending ? `${rq.pending} product request${rq.pending > 1 ? 's' : ''} waiting` : 'Product requests'}</b> — customers asking for items that aren't on the list. <button class="small ${rq.pending ? 'primary' : ''}" id="open-req">Review requests</button></div>`;
+    $('#open-req').onclick = () => requestsDialog();
+  }).catch(() => {});
+  tbody.addEventListener('click', (e) => { const a = e.target.closest('[data-edit-item]'); if (a) { e.preventDefault(); itemDialog(rows.find((r) => r.sku === a.dataset.editItem)); } });
   const render = () => {
     const q = $('#q').value.trim().toLowerCase(), f = $('#flt').value;
     const show = rows.filter((r) => {
@@ -232,7 +239,7 @@ function consRow(r) {
   if (r.action && !ACTIONS.includes(r.action)) actOpts[r.action] = r.action;
   return `<tr data-sku="${esc(r.sku)}" class="${r.total_ordered ? '' : 'muted'}">
     <td class="small">${esc(r.sku)}</td>
-    <td>${esc(r.name)}<div class="small muted">${esc(r.uom)}${r.flag_note ? ' · <span class="badge flag">may be discontinued</span>' : ''}</div></td>
+    <td><a href="#" data-edit-item="${esc(r.sku)}" title="Edit product details">${esc(r.name)}</a><div class="small muted">${esc(r.uom)}${r.category ? ' · ' + esc(r.category) : ''}${r.country ? ' · ' + esc(r.country) : ''}${r.flag_note ? ' · <span class="badge flag">may be discontinued</span>' : ''}</div></td>
     <td>${inp('price', r.price, 'number', 'n').replace('step="1"', 'step="0.01"' + (OWNER ? '' : ' disabled title="Only the owner can change prices"'))}</td>
     ${o.map((x) => { const p = r.per[x.id]; return `<td class="num">${p ? int(p.qty) + (p.final != null && p.final !== p.qty ? ` <span class="small diff-neg">→${p.final}</span>` : '') : ''}</td>`; }).join('')}
     <td class="num"><b>${r.total_ordered ? int(r.total_ordered) : ''}</b></td>
@@ -742,16 +749,87 @@ async function edi850Dialog(round) {
   };
 }
 
+// product details (name, case size, category, country; price for the owner)
+function itemDialog(it) {
+  if (!it) return;
+  const f = (n, label, type = 'text', ph = '') => `<label class="field">${label}<input name="${n}" type="${type}" placeholder="${esc(ph)}" value="${esc(it[n] ?? '')}" ${n === 'price' && !OWNER ? 'disabled' : ''} ${type === 'number' ? 'step="0.01" min="0"' : ''}></label>`;
+  const d = dialog(`<div class="dlg-head"><h2>${esc(it.sku)} · ${esc(it.name)}</h2></div><div class="dlg-body form-grid">
+    ${f('name', 'Product name')}${f('pack', 'Units per case', 'text', 'e.g. 12')}${f('uom', 'Unit of measure', 'text', 'e.g. CASE OF 12 x 450g')}
+    ${f('price', 'Price per case' + (OWNER ? '' : ' (owner only)'), 'number')}
+    ${f('category', 'Category', 'text', 'e.g. Sauces & condiments')}${f('country', 'Country of origin', 'text', 'e.g. South Africa')}
+    <p class="small muted full" style="margin:0">Category and country are stored for every product and let customers filter the order form. You can also fill them in bulk: add <b>Category</b> and <b>Country</b> columns to your Excel form and use <b>Import products</b>.</p>
+    </div><div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>Save</button></div>`, { wide: true });
+  $('[data-ok]', d).onclick = async () => {
+    const body = {}; for (const n of ['name', 'pack', 'uom', 'category', 'country']) body[n] = $(`[name=${n}]`, d).value;
+    if (OWNER && $('[name=price]', d).value !== String(it.price)) body.price = $('[name=price]', d).value;
+    if (!body.name.trim()) return toast('Name is required', true);
+    try { await api(`/api/admin/rounds/${ROUND_ID}/items/${encodeURIComponent(it.sku)}`, { method: 'PUT', body }); d.close(); toast('Saved'); showConsolidation(); } catch (e) { fail(e); }
+  };
+}
+
+// customers' product requests for the selected round
+async function requestsDialog() {
+  let rq; try { rq = await api(`/api/admin/rounds/${ROUND_ID}/requests`); } catch (e) { return fail(e); }
+  const items = (CONS && CONS.rows) || [];
+  const stLabel = { pending: 'Waiting', confirmed: 'Confirmed', declined: 'Declined' };
+  const d = dialog(`<div class="dlg-head"><div><h2 style="margin:0">Product requests</h2><div class="small muted">Confirm a request to add the product to this round's list (for everyone) and the cases to that customer's order. Or match it to an item you already have, or decline it with a note.</div></div></div>
+    <div class="dlg-body stack">
+      <datalist id="dl-cat">${rq.categories.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
+      <datalist id="dl-ctry">${rq.countries.map((c) => `<option value="${esc(c)}">`).join('')}</datalist>
+      <datalist id="dl-items">${items.map((i) => `<option value="${esc(i.sku)}">${esc(i.name)}</option>`).join('')}</datalist>
+      ${rq.requests.map((r) => `<div class="card stack req" data-id="${r.id}" style="background:var(--paper)">
+        <div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(r.description)}</b> · ${int(r.qty)} case${r.qty > 1 ? 's' : ''}${r.pack ? ` · ${esc(r.pack)} per case` : ''}
+          <div class="small muted">${esc(r.business_name)} · ${fmtDateTime(r.created_at)}${r.note ? ' · ' + esc(r.note) : ''}</div></div>
+          ${badge(r.status === 'pending' ? 'pending' : r.status === 'confirmed' ? 'approved' : 'rejected', stLabel[r.status])}</div>
+        ${r.status !== 'pending' ? `<div class="small">${r.status === 'confirmed' ? `Added as item <b>${esc(r.sku)}</b> × ${int(r.qty)}` : 'Declined'}${r.reply ? ' — ' + esc(r.reply) : ''}${r.resolved_by_name ? ` · by ${esc(r.resolved_by_name)}` : ''}</div>` : `
+        <div class="form-grid">
+          <label class="field">Product code (item number) *<input data-f="sku" list="dl-items" placeholder="New code, or pick an existing item"></label>
+          <label class="field">Correct product name<input data-f="name" value="${esc(r.description)}"></label>
+          <label class="field">Units per case<input data-f="pack" value="${esc((r.pack || '').replace(/[^0-9]/g, ''))}"></label>
+          <label class="field">Unit of measure<input data-f="uom" placeholder="e.g. CASE OF 12 x 470g"></label>
+          <label class="field">Cases for this customer *<input data-f="qty" type="number" min="0" step="1" value="${r.qty}"></label>
+          <label class="field">Price per case${OWNER ? '' : ' (owner sets this)'}<input data-f="price" type="number" step="0.01" min="0" ${OWNER ? '' : 'disabled'}></label>
+          <label class="field">Category<input data-f="category" list="dl-cat"></label>
+          <label class="field">Country of origin<input data-f="country" list="dl-ctry"></label>
+          <label class="field full">Note to the customer (optional when confirming, required when declining)<input data-f="reply"></label>
+        </div>
+        <div class="small muted" data-match></div>
+        <div class="row"><button class="primary small" data-act="confirm">Confirm and add to order</button><button class="danger small" data-act="decline">Decline</button></div>`}
+      </div>`).join('') || '<p class="muted">No requests for this round yet.</p>'}
+    </div><div class="dlg-foot"><button class="primary" data-close>Done</button></div>`, { wide: true });
+  d.addEventListener('input', (e) => {
+    if (!e.target.matches('[data-f=sku]')) return;
+    const card = e.target.closest('.req'); const it = items.find((i) => i.sku === e.target.value.trim());
+    $('[data-match]', card).innerHTML = it ? `Matches <b>${esc(it.name)}</b> already on the list (${money(it.price)} a case). Confirming adds the cases to the customer's order; name, case size and price stay as they are.` : '';
+  });
+  d.addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-act]'); if (!b) return;
+    const card = b.closest('.req'); const v = Object.fromEntries($$('[data-f]', card).map((i) => [i.dataset.f, i.value]));
+    try {
+      if (b.dataset.act === 'decline') {
+        if (!v.reply.trim()) return toast('Add a note telling the customer why', true);
+        await api(`/api/admin/requests/${card.dataset.id}/decline`, { method: 'POST', body: { reply: v.reply } });
+        toast('Declined');
+      } else {
+        const r = await api(`/api/admin/requests/${card.dataset.id}/confirm`, { method: 'POST', body: v });
+        toast(r.added ? `Added ${r.sku} to the list and the order${r.needs_price ? ' — set its price' : ''}` : `Added ${r.sku} to the order`);
+      }
+      d.close(); requestsDialog(); showConsolidation();
+    } catch (err) { fail(err); }
+  });
+}
+
 // add a single product to a round
 function addItemDialog(roundId) {
   const d = dialog(`<div class="dlg-head"><h2>Add item to the list</h2></div><div class="dlg-body form-grid">
     <label class="field">Item number *<input name="sku"></label><label class="field">Item name *<input name="name"></label>
     <label class="field">Units per case<input name="pack" inputmode="numeric" placeholder="e.g. 12"></label><label class="field">Unit of measure<input name="uom" placeholder="e.g. CASE OF 12 x 450g"></label>
     <label class="field">Price per case<input name="price" type="number" step="0.01" min="0"></label>
+    <label class="field">Category<input name="category" placeholder="e.g. Sauces & condiments"></label><label class="field">Country of origin<input name="country" placeholder="e.g. South Africa"></label>
     <label class="field">Note for customers (optional)<input name="note" placeholder="e.g. May not be in final loading"></label></div>
     <div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>Add item</button></div>`);
   $('[data-ok]', d).onclick = async () => {
-    const body = Object.fromEntries(['sku', 'name', 'pack', 'uom', 'price', 'note'].map((n) => [n, $(`[name=${n}]`, d).value]));
+    const body = Object.fromEntries(['sku', 'name', 'pack', 'uom', 'price', 'note', 'category', 'country'].map((n) => [n, $(`[name=${n}]`, d).value]));
     try { await api(`/api/admin/rounds/${roundId}/items`, { method: 'POST', body }); d.close(); toast(`Added ${body.name}`); showRounds(); } catch (e) { fail(e); }
   };
 }

@@ -173,6 +173,8 @@ async function showOrder(roundId) {
   const priceOf = Object.fromEntries(items.map((i) => [i.sku, i.price]));
   const sugValue = sugLines.reduce((a, [k, v]) => a + v.qty * (priceOf[k] || 0), 0);
   const hasHist = (d.history || []).length > 0;
+  const cats = [...new Set(items.map((i) => i.category).filter(Boolean))].sort();
+  const ctrys = [...new Set(items.map((i) => i.country).filter(Boolean))].sort();
   const st = order?.status || 'draft';
   view.innerHTML = `
     <div class="row" style="margin-bottom:.5rem"><a href="#">← All orders</a></div>
@@ -217,6 +219,8 @@ async function showOrder(roundId) {
       <label class="row small"><input type="checkbox" id="only-mine"> Only items on my order</label>
       ${hasHist ? `<label class="row small"><input type="checkbox" id="only-usual"> Only items I usually order</label>` : ''}
       <label class="row small"><input type="checkbox" id="hide-flag"> Hide possibly discontinued</label>
+      ${cats.length ? `<select id="f-cat" class="small"><option value="">All categories</option>${cats.map((c) => `<option>${esc(c)}</option>`).join('')}</select>` : ''}
+      ${ctrys.length ? `<select id="f-ctry" class="small"><option value="">All countries</option>${ctrys.map((c) => `<option>${esc(c)}</option>`).join('')}</select>` : ''}
       ${editable ? `<button class="small" id="import">Upload filled Excel form</button> <button class="small" id="import-edi">Upload EDI 850</button>` : ''}
       <button class="small link-btn" id="edi-help" type="button" style="text-decoration:underline">EDI help</button>
       ${previous.name && editable && !hasHist ? `<button class="small" id="copy-prev">Copy last order (${esc(previous.name)})</button>` : ''}
@@ -232,6 +236,18 @@ async function showOrder(roundId) {
         <tbody>${items.map((it) => rowHtml(it, d.lines[it.sku] || 0, previous, editable, hasHist ? sug : null)).join('')}</tbody>
       </table>
     </div>
+    <div class="card stack" style="margin-top:1rem" id="req-card">
+      <div><h2 style="margin:0">Can't find a product?</h2>
+      <p class="small muted" style="margin:.2rem 0 0">Tell us what you're looking for and how many cases. We'll try to source it, confirm the product, case size and price, and add it to your order.</p></div>
+      <div id="req-list">${requestsHtml(d.requests || [], editable)}</div>
+      ${editable ? `<form id="req-form" class="form-grid" autocomplete="off">
+        <label class="field full">Product (brand, name, size) *<input name="description" maxlength="200" placeholder="e.g. Mrs Balls Chutney Original 470g"></label>
+        <label class="field">Units per case (if you know)<input name="pack" maxlength="40" placeholder="e.g. 12"></label>
+        <label class="field">Cases wanted *<input name="qty" type="number" min="1" step="1" inputmode="numeric"></label>
+        <label class="field full">Notes (optional)<input name="note" maxlength="300" placeholder="e.g. barcode, link, or the supplier you buy it from now"></label>
+        <div class="full"><button class="primary small">Add request</button></div>
+      </form>` : ''}
+    </div>
     <div class="card" style="margin-top:1rem">
       <div class="form-grid">
         <label class="field">Your order reference (optional)<input id="cref" value="${esc(order?.customer_ref || '')}" ${editable ? '' : 'disabled'}></label>
@@ -239,6 +255,19 @@ async function showOrder(roundId) {
       </div>
     </div>`;
   const tbody = $('#tbl tbody');
+  $('#req-form')?.addEventListener('submit', async (e) => {
+    e.preventDefault(); const f = e.target;
+    try {
+      const r = await api(`/api/my/rounds/${round.id}/requests`, { method: 'POST', body: { description: f.description.value, pack: f.pack.value, qty: f.qty.value, note: f.note.value } });
+      toast(r.unsigned ? 'Request added. Your PO needs signing again.' : 'Request added. We\u2019ll confirm it soon.');
+      showOrder(round.id);
+    } catch (err) { fail(err); }
+  });
+  $('#req-list').addEventListener('click', async (e) => {
+    const b = e.target.closest('button[data-rmreq]'); if (!b) return;
+    if (!confirm('Remove this request?')) return;
+    try { await api('/api/my/requests/' + b.dataset.rmreq, { method: 'DELETE' }); showOrder(round.id); } catch (err) { fail(err); }
+  });
   tbody.addEventListener('input', (e) => { if (e.target.matches('input.qty')) onQty(e.target); });
   tbody.addEventListener('click', (e) => {
     const sb = e.target.closest('[data-why]');
@@ -249,15 +278,19 @@ async function showOrder(roundId) {
   });
   const filter = () => {
     const q = $('#q').value.trim().toLowerCase(), mine = $('#only-mine').checked, hide = $('#hide-flag').checked, usual = $('#only-usual')?.checked;
+    const fc = $('#f-cat')?.value || '', fk = $('#f-ctry')?.value || '';
     for (const tr of tbody.rows) {
       const qty = parseInt(tr.querySelector('input.qty')?.value || tr.dataset.qty, 10) || 0;
-      const show = (!q || tr.dataset.search.includes(q)) && (!mine || qty > 0) && (!hide || !tr.dataset.flag) && (!usual || tr.dataset.usual || qty > 0);
+      const show = (!q || tr.dataset.search.includes(q)) && (!mine || qty > 0) && (!hide || !tr.dataset.flag) && (!usual || tr.dataset.usual || qty > 0)
+        && (!fc || tr.dataset.cat === fc) && (!fk || tr.dataset.ctry === fk);
       tr.classList.toggle('hidden', !show);
     }
   };
   $('#q').addEventListener('input', debounce(filter, 150));
   $('#only-mine').onchange = filter; $('#hide-flag').onchange = filter;
   if ($('#only-usual')) $('#only-usual').onchange = filter;
+  if ($('#f-cat')) $('#f-cat').onchange = filter;
+  if ($('#f-ctry')) $('#f-ctry').onchange = filter;
   $('#fill-sug')?.addEventListener('click', () => {
     const filled = [...tbody.rows].filter((tr) => (parseInt(tr.dataset.qty, 10) || 0) > 0).length;
     const replace = filled ? confirm(`You've already entered ${filled} line${filled > 1 ? 's' : ''}.\n\nOK = replace everything with the suggested order\nCancel = only fill the empty lines`) : true;
@@ -292,7 +325,7 @@ function rowHtml(it, qty, previous, editable, sug) {
   const arrow = sg ? ({ up: '<span class="trend up">▲</span>', down: '<span class="trend down">▼</span>', new: '<span class="trend new">new</span>' }[sg.trend] || '') : '';
   const why = sg ? `Past ${sg.orders} order${sg.orders > 1 ? 's' : ''}, newest first: ${sg.history.join(', ')} cases. Suggested ${sg.qty || 'none'}.` : '';
   return `<tr data-sku="${esc(it.sku)}" data-price="${it.price}" data-pack="${pack}" data-qty="${qty}" data-flag="${it.flag_note ? 1 : ''}"
-      data-search="${esc((it.sku + ' ' + it.name).toLowerCase())}" data-usual="${sg && (sg.qty || prev) ? 1 : ''}" class="${qty ? 'has-qty' : ''}">
+      data-search="${esc((it.sku + ' ' + it.name + ' ' + (it.category || '') + ' ' + (it.country || '')).toLowerCase())}" data-usual="${sg && (sg.qty || prev) ? 1 : ''}" data-cat="${esc(it.category || '')}" data-ctry="${esc(it.country || '')}" class="${qty ? 'has-qty' : ''}">
     <td class="small muted">${esc(it.sku)}</td>
     <td>${esc(it.name)}${it.flag_note ? `<div><span class="badge flag" title="${esc(it.flag_note)}">May not be in final loading</span></div>` : ''}</td>
     <td class="small hide-sm">${esc(it.uom)}</td>
@@ -354,6 +387,15 @@ async function importExcel() {
   } catch (e) { fail(e); }
 }
 
+function requestsHtml(list, editable) {
+  if (!list.length) return '';
+  const st = { pending: '<span class="badge pending">Waiting for us</span>', confirmed: '<span class="badge approved">Added to your order</span>', declined: '<span class="badge rejected">Not available</span>' };
+  return `<div class="table-wrap"><table><thead><tr><th>You asked for</th><th class="num">Cases</th><th>Status</th><th></th></tr></thead><tbody>
+    ${list.map((r) => `<tr><td>${esc(r.description)}${r.pack ? ` <span class="small muted">· ${esc(r.pack)} per case</span>` : ''}${r.note ? `<div class="small muted">${esc(r.note)}</div>` : ''}
+      ${r.status === 'confirmed' ? `<div class="small">→ Item ${esc(r.sku)} on your order</div>` : ''}${r.reply ? `<div class="small"><b>Our note:</b> ${esc(r.reply)}</div>` : ''}</td>
+      <td class="num">${int(r.qty)}</td><td>${st[r.status] || esc(r.status)}</td>
+      <td>${editable && r.status === 'pending' ? `<button class="small danger" type="button" data-rmreq="${r.id}">Remove</button>` : ''}</td></tr>`).join('')}</tbody></table></div>`;
+}
 async function importEdi() {
   const f = await pickFile('.edi,.x12,.txt,.850,text/plain'); if (!f) return;
   try {
