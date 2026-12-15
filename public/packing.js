@@ -2,7 +2,6 @@
 const view = $('#view');
 let ME = null;
 let LAST_PALLET = '1';
-const fmtTime = (d) => { if (!d) return ''; const x = new Date(d); return isNaN(x) ? d : x.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }); };
 const PACK_STATUS = { not_started: ['open', 'Not started'], in_progress: ['pending', 'In progress'], packed: ['approved', 'Packed'] };
 const SOURCES = { 'warehouse stock': 'Warehouse stock', supplier: 'Supplier', substitute: 'Substitute for a short item', other: 'Other (say where in the note)' };
 
@@ -206,21 +205,4 @@ function lineHtml(l, locked) {
     ${body}
     <div class="print-only small">Picked: ______ &nbsp; Packed: ______ &nbsp; Pallet: ____ &nbsp; Initials: ____</div>
   </div>`;
-}
-
-function pickPhotos() {
-  return new Promise((resolve) => {
-    const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.multiple = true; i.setAttribute('capture', 'environment');
-    i.onchange = () => resolve([...i.files]); i.click();
-  });
-}
-// Phone photos are large; resize to 1600px JPEG before upload to keep the disk small and uploads quick.
-async function shrinkPhoto(file) {
-  try {
-    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
-    const s = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
-    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
-    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
-    return await new Promise((r) => c.toBlob((b) => r(b || file), 'image/jpeg', 0.82));
-  } catch { return file; }
 }

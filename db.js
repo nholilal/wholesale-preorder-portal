@@ -226,6 +226,28 @@ CREATE TABLE IF NOT EXISTS pack_events (
 CREATE INDEX IF NOT EXISTS pack_events_order ON pack_events(order_id, at);
 `);
 db.exec(`
+CREATE TABLE IF NOT EXISTS disputes (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  sku TEXT NOT NULL,
+  type TEXT NOT NULL CHECK (type IN ('damaged','price','not_received')),
+  qty INTEGER,                -- cases damaged / not received (or affected by the price issue)
+  expected_price REAL,        -- price issue: the price per case they expected
+  reason TEXT,
+  status TEXT NOT NULL DEFAULT 'draft',   -- draft | open | accepted | rejected
+  credit REAL,                -- agreed credit when accepted
+  resolution TEXT,            -- note back to the customer
+  created_at TEXT NOT NULL, submitted_at TEXT, resolved_at TEXT, resolved_by INTEGER
+);
+CREATE INDEX IF NOT EXISTS disputes_status ON disputes(status, submitted_at);
+CREATE TABLE IF NOT EXISTS dispute_photos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  dispute_id INTEGER NOT NULL REFERENCES disputes(id) ON DELETE CASCADE,
+  mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, at TEXT NOT NULL
+);
+`);
+db.exec(`
 CREATE TABLE IF NOT EXISTS product_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   round_id INTEGER NOT NULL REFERENCES rounds(id) ON DELETE CASCADE,

@@ -984,6 +984,143 @@ app.post('/api/pack/orders/:id/reopen', requireAdmin, wrap((req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------------- disputes: customers report damaged, price or not-received lines ----------------
+const DISPUTE_TYPES = { damaged: 'Damaged', price: 'Price issue', not_received: 'Not received' };
+function disputeLine(orderId, sku) {
+  const doc = orderDoc(orderId);
+  const l = doc.lines.find((x) => x.sku === sku);
+  return { doc, l };
+}
+function suggestedCredit(d, l) {
+  if (!l) return 0;
+  if (d.type === 'price') return Math.max(0, round2((l.final_price - (d.expected_price || 0)) * (d.qty || l.final_qty || 0)));
+  return round2((d.qty || 0) * l.final_price);
+}
+function disputeView(d, forTeam) {
+  const { doc, l } = disputeLine(d.order_id, d.sku);
+  const photos = db.prepare('SELECT id, at FROM dispute_photos WHERE dispute_id = ? ORDER BY id').all(d.id);
+  const out = { ...d, type_label: DISPUTE_TYPES[d.type], item: l ? { name: l.name, uom: l.uom, ordered: l.qty, delivered: l.final_qty, price: l.final_price } : null, photos };
+  if (forTeam) {
+    out.suggested_credit = suggestedCredit(d, l);
+    out.customer = doc.wholesaler.business_name;
+    out.order = { id: doc.order.id, po_number: doc.order.po_number, invoice_number: doc.order.invoice_number, status: doc.order.status, round: doc.round.name };
+    const pl = db.prepare(`SELECT l.picked_qty, l.picked_at, l.pick_note, l.packed_qty, l.packed_at, l.pallet, l.pack_note, k.contact_name AS picked_by, p.contact_name AS packed_by
+      FROM order_lines l LEFT JOIN users k ON k.id = l.picked_by LEFT JOIN users p ON p.id = l.packed_by WHERE l.order_id = ? AND l.sku = ?`).get(d.order_id, d.sku) || {};
+    const o = db.prepare('SELECT o.packing_status, o.packed_at, o.pallet_count, u.contact_name AS packed_by FROM orders o LEFT JOIN users u ON u.id = o.packed_by WHERE o.id = ?').get(d.order_id);
+    const extras = db.prepare('SELECT description, qty, source, note, at FROM pack_extras WHERE order_id = ? AND sku = ?').all(d.order_id, d.sku);
+    out.packing = { ...pl, order_status: o.packing_status, order_packed_at: o.packed_at, order_packed_by: o.packed_by, pallet_count: o.pallet_count, extras,
+      pallet_photos: db.prepare('SELECT id, caption, at FROM pack_photos WHERE order_id = ? ORDER BY id').all(d.order_id) };
+    out.resolved_by_name = d.resolved_by ? (db.prepare('SELECT contact_name FROM users WHERE id = ?').get(d.resolved_by) || {}).contact_name : null;
+  }
+  return out;
+}
+const myOrder = (req) => {
+  const o = db.prepare('SELECT * FROM orders WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!o) throw new HttpError(404, 'Order not found');
+  if (!['confirmed', 'invoiced'].includes(o.status)) throw new HttpError(400, 'You can report a problem once your final order is confirmed.');
+  return o;
+};
+const myDispute = (req) => {
+  const d = db.prepare('SELECT * FROM disputes WHERE id = ? AND user_id = ?').get(req.params.id, req.user.id);
+  if (!d) throw new HttpError(404, 'Not found');
+  return d;
+};
+
+app.get('/api/my/orders/:id/disputes', requireUser, wrap((req, res) => {
+  const o = myOrder(req);
+  const doc = orderDoc(o.id);
+  const lines = doc.lines.filter((l) => l.final_qty > 0).map((l) => ({ sku: l.sku, name: l.name, uom: l.uom, delivered: l.final_qty, price: l.final_price }));
+  db.prepare("DELETE FROM disputes WHERE order_id = ? AND user_id = ? AND status = 'draft' AND created_at < ?").run(o.id, req.user.id, new Date(Date.now() - 864e5).toISOString());
+  const disputes = db.prepare('SELECT * FROM disputes WHERE order_id = ? AND user_id = ? ORDER BY id DESC').all(o.id, req.user.id).map((d) => disputeView(d, false));
+  res.json({ order: { id: o.id, po_number: o.po_number, invoice_number: o.invoice_number, round: doc.round.name }, lines, disputes });
+}));
+
+app.post('/api/my/orders/:id/disputes', requireUser, wrap((req, res) => {
+  const o = myOrder(req);
+  const b = req.body || {};
+  if (!DISPUTE_TYPES[b.type]) throw new HttpError(400, 'Choose what the problem is');
+  const { l } = disputeLine(o.id, String(b.sku || ''));
+  if (!l || !(l.final_qty > 0)) throw new HttpError(400, 'Pick an item from your order');
+  const qty = parseInt(b.qty, 10);
+  if (!(qty >= 1 && qty <= l.final_qty)) throw new HttpError(400, `Enter how many cases (1 to ${l.final_qty})`);
+  const reason = strOrNull(String(b.reason || '').slice(0, 1000));
+  let expected = null;
+  if (b.type === 'price') {
+    expected = Number(b.expected_price);
+    if (!(expected >= 0) || String(b.expected_price ?? '').trim() === '') throw new HttpError(400, 'Enter the price per case you expected');
+    if (round2(expected) >= round2(l.final_price)) throw new HttpError(400, `Your invoice price is ${round2(l.final_price).toFixed(2)} a case. Enter the lower price you expected.`);
+    if (!reason) throw new HttpError(400, 'Tell us why you expected that price (e.g. the quote or price list you were given)');
+    expected = round2(expected);
+  }
+  if (b.type === 'damaged' && !reason) { /* optional */ }
+  const open = db.prepare("SELECT COUNT(*) n FROM disputes WHERE order_id = ? AND sku = ? AND type = ? AND status IN ('draft','open')").get(o.id, l.sku, b.type).n;
+  if (open) throw new HttpError(400, 'You already have an open report of this type for this item. We\'ll get back to you on it.');
+  const id = db.prepare('INSERT INTO disputes (order_id, user_id, sku, type, qty, expected_price, reason, status, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(o.id, req.user.id, l.sku, b.type, qty, expected, reason, 'draft', nowIso()).lastInsertRowid;
+  res.json({ id, needs_photo: b.type === 'damaged' });
+}));
+
+app.post('/api/my/disputes/:id/photos', requireUser, express.raw({ type: '*/*', limit: '13mb' }), wrap((req, res) => {
+  const d = myDispute(req);
+  if (!['draft', 'open'].includes(d.status)) throw new HttpError(400, 'This report has already been answered.');
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) throw new HttpError(400, 'No photo received');
+  if (buf.length > 12 * 1024 * 1024) throw new HttpError(400, 'That photo is too large');
+  const mime = sniffMime(buf);
+  if (!['image/jpeg', 'image/png'].includes(mime)) throw new HttpError(400, 'Please upload a JPG or PNG photo');
+  if (db.prepare('SELECT COUNT(*) n FROM dispute_photos WHERE dispute_id = ?').get(d.id).n >= 10) throw new HttpError(400, 'Up to 10 photos per report');
+  const id = db.prepare('INSERT INTO dispute_photos (dispute_id, mime, size, data, at) VALUES (?, ?, ?, ?, ?)').run(d.id, mime, buf.length, buf, nowIso()).lastInsertRowid;
+  res.json({ id });
+}));
+app.get('/api/my/disputes/:id/photos/:pid', requireUser, wrap((req, res) => {
+  const d = myDispute(req);
+  const p = db.prepare('SELECT * FROM dispute_photos WHERE id = ? AND dispute_id = ?').get(req.params.pid, d.id);
+  if (!p) throw new HttpError(404, 'Photo not found');
+  res.setHeader('Content-Type', p.mime); res.setHeader('X-Content-Type-Options', 'nosniff'); res.end(p.data);
+}));
+app.post('/api/my/disputes/:id/submit', requireUser, wrap((req, res) => {
+  const d = myDispute(req);
+  if (d.status !== 'draft') return res.json({ ok: true });
+  const photos = db.prepare('SELECT COUNT(*) n FROM dispute_photos WHERE dispute_id = ?').get(d.id).n;
+  if (d.type === 'damaged' && !photos) throw new HttpError(400, 'Add at least one photo of the damage.');
+  db.prepare("UPDATE disputes SET status = 'open', submitted_at = ? WHERE id = ?").run(nowIso(), d.id);
+  const { l, doc } = disputeLine(d.order_id, d.sku);
+  log(`Dispute from ${req.user.business_name} on ${doc.order.invoice_number || doc.order.po_number}: ${DISPUTE_TYPES[d.type]} — ${l ? l.name : d.sku} × ${d.qty}${d.type === 'price' ? ` (expected ${d.expected_price})` : ''}`, { user_id: req.user.id, order_id: d.order_id });
+  res.json({ ok: true });
+}));
+app.delete('/api/my/disputes/:id', requireUser, wrap((req, res) => {
+  const d = myDispute(req);
+  if (d.status !== 'draft') throw new HttpError(400, 'This report has been sent. Contact us to withdraw it.');
+  db.prepare('DELETE FROM disputes WHERE id = ?').run(d.id);
+  res.json({ ok: true });
+}));
+
+app.get('/api/admin/disputes', requireAdmin, (req, res) => {
+  const st = ['open', 'accepted', 'rejected'].includes(req.query.status) ? req.query.status : 'open';
+  const list = db.prepare("SELECT * FROM disputes WHERE status = ? ORDER BY submitted_at DESC LIMIT 300").all(st).map((d) => disputeView(d, true));
+  const counts = Object.fromEntries(db.prepare("SELECT status, COUNT(*) n FROM disputes WHERE status != 'draft' GROUP BY status").all().map((x) => [x.status, x.n]));
+  res.json({ status: st, disputes: list, counts });
+});
+app.get('/api/admin/dispute-photos/:pid', requireAdmin, wrap((req, res) => {
+  const p = db.prepare('SELECT * FROM dispute_photos WHERE id = ?').get(req.params.pid);
+  if (!p) throw new HttpError(404, 'Photo not found');
+  res.setHeader('Content-Type', p.mime); res.setHeader('X-Content-Type-Options', 'nosniff'); res.end(p.data);
+}));
+app.post('/api/admin/disputes/:id/resolve', requireOwner, wrap((req, res) => {
+  const d = db.prepare("SELECT * FROM disputes WHERE id = ? AND status = 'open'").get(req.params.id);
+  if (!d) throw new HttpError(404, 'Not found or already resolved');
+  const b = req.body || {};
+  const decision = { accept: 'accepted', reject: 'rejected' }[b.decision];
+  if (!decision) throw new HttpError(400, 'Choose accept or reject');
+  const note = strOrNull(b.note);
+  if (decision === 'rejected' && !note) throw new HttpError(400, 'Tell the customer why, e.g. "Packed and photographed on the pallet at 10:42 on Mar 3."');
+  const credit = decision === 'accepted' ? round2(Number(b.credit) || 0) : null;
+  if (decision === 'accepted' && credit < 0) throw new HttpError(400, 'Credit can\'t be negative');
+  db.prepare('UPDATE disputes SET status = ?, credit = ?, resolution = ?, resolved_at = ?, resolved_by = ? WHERE id = ?').run(decision, credit, note, nowIso(), req.user.id, d.id);
+  log(`Dispute #${d.id} ${decision}${credit ? ` — credit ${credit.toFixed(2)}` : ''}${note ? ': ' + note : ''}`, { user_id: d.user_id, order_id: d.order_id });
+  res.json({ ok: true });
+}));
+
 // ---------------- wholesaler API ----------------
 app.get('/api/my/rounds', requireUser, (req, res) => {
   const rows = db.prepare(`SELECT r.*, o.id AS order_id, o.status AS order_status, o.po_number, o.invoice_number,

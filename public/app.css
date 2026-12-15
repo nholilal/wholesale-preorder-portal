@@ -219,3 +219,11 @@ body.staff .owner-only { display: none !important; }
 .pack-line.picked .stage-tag { color: #2f5bb5; }
 .pack-line.done .stage-tag { color: var(--good); }
 .accent-btn { background: var(--brand-2); }
+
+.thumbs { display: flex; flex-wrap: wrap; gap: .4rem; margin-top: .3rem; }
+.thumbs img { width: 84px; height: 64px; object-fit: cover; border-radius: 6px; border: 1px solid var(--line); }
+.dtype { display: flex; flex-wrap: wrap; gap: .5rem; margin-top: .3rem; }
+.dtype label { border: 1px solid var(--line); border-radius: 8px; padding: .5rem .8rem; cursor: pointer; background: #fff; }
+.dtype label:has(input:checked) { border-color: var(--brand-2); background: var(--good-bg); }
+.dispute-row { border-top: 1px solid var(--line); padding-top: .6rem; }
+.dispute .form-grid { grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); }

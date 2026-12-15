@@ -16,6 +16,7 @@ const ACTIONS = ['', 'Allocate in full', 'Share pro-rata across wholesalers', 'P
   document.body.classList.toggle('staff', !OWNER);
   $('#brand').textContent = (COMPANY.name || 'Back office') + ' · ' + (OWNER ? 'Back office' : 'Staff: ' + (me.user.contact_name || me.user.username));
   if (OWNER) refreshApprovalCount();
+  refreshDisputeCount();
   await loadRounds();
   $('#round-pick').onchange = (e) => { ROUND_ID = Number(e.target.value); localStorage.setItem('round', ROUND_ID); const [tab] = location.hash.slice(1).split('/'); go(tab || 'rounds'); };
   $$('#tabs button').forEach((b) => (b.onclick = () => go(b.dataset.tab)));
@@ -39,7 +40,7 @@ function route() {
   if (['consolidation', 'orders', 'rounds'].includes(tab)) loadRounds().catch(() => {});
   if (!OWNER && ['approvals', 'team', 'settings', 'activity'].includes(tab)) tab = 'rounds';
   view.onclick = null;
-  const fn = { rounds: showRounds, consolidation: showConsolidation, orders: showOrders, wholesalers: showWholesalers, approvals: showApprovals, team: showTeam, settings: showSettings, activity: showActivity }[tab] || showRounds;
+  const fn = { rounds: showRounds, consolidation: showConsolidation, orders: showOrders, wholesalers: showWholesalers, approvals: showApprovals, disputes: showDisputes, team: showTeam, settings: showSettings, activity: showActivity }[tab] || showRounds;
   fn().catch(fail);
 }
 const needRound = () => { if (!ROUND_ID) { view.innerHTML = '<div class="card">Create an order round first.</div>'; return false; } return true; };
@@ -702,6 +703,55 @@ function wholesalerDialog(w) {
       } else { if (OWNER) body.active = $('[name=active]', d).checked; body.edi_id = v('edi_id'); body.edi_qualifier = v('edi_qualifier'); await api('/api/admin/wholesalers/' + w.id, { method: 'PUT', body }); d.close(); toast('Saved'); }
       refreshList();
     } catch (e) { fail(e); }
+  };
+}
+
+// ======================= DISPUTES =======================
+const D_TYPE = { damaged: 'Damaged', price: 'Price issue', not_received: 'Not received' };
+async function refreshDisputeCount() {
+  try { const a = await api('/api/admin/disputes?status=open'); const el = $('#disp-count'); el.textContent = a.counts.open || 0; el.classList.toggle('hidden', !a.counts.open); return a; } catch { return null; }
+}
+async function showDisputes(status = 'open') {
+  const a = await api('/api/admin/disputes?status=' + status);
+  const c = a.counts;
+  const pk = (x) => {
+    const p = x.packing;
+    const row = (label, qty, at, by, extra) => (at ? `<li><b>${label} ${int(qty)}</b> at <b>${fmtTime(at)}</b> by ${esc(by || '')}${extra || ''}</li>` : `<li class="muted">${label}: not recorded</li>`);
+    return `<ul class="flag-list small">
+      ${row('Picked', p.picked_qty, p.picked_at, p.picked_by, p.pick_note ? ' · ' + esc(p.pick_note) : '')}
+      ${row('Packed', p.packed_qty, p.packed_at, p.packed_by, (p.pallet ? ' · pallet ' + esc(p.pallet) : '') + (p.pack_note ? ' · ' + esc(p.pack_note) : ''))}
+      ${p.extras.map((e) => `<li>Extra ${int(e.qty)} from ${esc(e.source)} at ${fmtTime(e.at)}${e.note ? ' · ' + esc(e.note) : ''}</li>`).join('')}
+      <li>Order ${p.order_status === 'packed' ? `marked packed at <b>${fmtTime(p.order_packed_at)}</b> by ${esc(p.order_packed_by || '')}, ${int(p.pallet_count)} pallet(s)` : 'not marked as packed'}</li></ul>
+      ${p.pallet_photos.length ? `<div class="thumbs">${p.pallet_photos.map((ph) => `<a href="/api/pack/photos/${ph.id}" target="_blank" rel="noopener" title="${esc(ph.caption || '')} ${fmtTime(ph.at)}"><img src="/api/pack/photos/${ph.id}" alt="Pallet photo"></a>`).join('')}</div><div class="small muted">Pallet photos taken ${p.pallet_photos.map((ph) => fmtTime(ph.at)).join(', ')}</div>` : '<div class="small muted">No pallet photos.</div>'}`;
+  };
+  view.innerHTML = `
+    <h1>Disputes</h1>
+    <p class="muted" style="margin-top:0">Customers report damaged, price or not-received lines on confirmed orders. Each report shows the line's picked and packed times to the second and the pallet photos, so you can check camera footage. ${OWNER ? 'Accept with a credit, or reject with a note the customer sees.' : 'The owner accepts or rejects them.'}</p>
+    <div class="row" style="margin-bottom:1rem">${['open', 'accepted', 'rejected'].map((s) => `<a class="btn small ${s === status ? 'primary' : ''}" href="#disputes" data-st="${s}">${{ open: 'Open', accepted: 'Accepted', rejected: 'Rejected' }[s]} (${c[s] || 0})</a>`).join('')}</div>
+    <div class="stack">${a.disputes.map((x) => `<div class="card stack dispute" data-id="${x.id}">
+      <div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(x.customer)}</b> · ${esc(x.item ? x.item.name : x.sku)} <span class="small muted">${esc(x.sku)}</span>
+        <div class="small muted">${esc(x.order.invoice_number || x.order.po_number || '')} · ${esc(x.order.round)} · reported ${fmtTime(x.submitted_at)}</div></div>
+        <span class="badge ${x.type === 'damaged' ? 'rejected' : x.type === 'price' ? 'pending' : 'open'}">${esc(D_TYPE[x.type])}</span></div>
+      <div class="form-grid">
+        <div><div class="small muted">Customer says</div>
+          <div><b>${int(x.qty)}</b> case${x.qty === 1 ? '' : 's'} ${x.type === 'not_received' ? 'not received' : x.type === 'damaged' ? 'damaged' : 'affected'} of ${int(x.item?.delivered)} delivered${x.type === 'price' ? `<br>Expected <b>${money(x.expected_price)}</b> a case, invoiced ${money(x.item?.price)}` : ''}</div>
+          ${x.reason ? `<div class="small">"${esc(x.reason)}"</div>` : ''}
+          ${x.photos.length ? `<div class="thumbs">${x.photos.map((p) => `<a href="/api/admin/dispute-photos/${p.id}" target="_blank" rel="noopener"><img src="/api/admin/dispute-photos/${p.id}" alt="Customer photo"></a>`).join('')}</div>` : ''}</div>
+        <div><div class="small muted">Our packing record</div>${pk(x)}</div>
+      </div>
+      ${x.status === 'open' ? (OWNER ? `<div class="form-grid">
+          <label class="field">Credit if accepted<input data-f="credit" type="number" step="0.01" min="0" value="${x.suggested_credit.toFixed(2)}"><span class="small muted">Suggested: ${x.type === 'price' ? 'price difference × cases' : 'cases × invoiced price'}</span></label>
+          <label class="field">Note to the customer (required if rejecting)<input data-f="note" placeholder="e.g. Packed and photographed on pallet 1 at 10:42:17 AM"></label></div>
+        <div class="row"><button class="primary small" data-res="accept">Accept and credit</button><button class="danger small" data-res="reject">Reject</button></div>` : '<div class="small muted">Waiting for the owner to decide.</div>')
+        : `<div class="small"><b>${x.status === 'accepted' ? `Accepted${x.credit ? ', credit ' + money(x.credit) : ''}` : 'Rejected'}</b> by ${esc(x.resolved_by_name || '')} ${fmtTime(x.resolved_at)}${x.resolution ? ' · ' + esc(x.resolution) : ''}</div>`}
+    </div>`).join('') || `<p class="muted">No ${status} disputes.</p>`}</div>`;
+  view.onclick = async (e) => {
+    const t = e.target.closest('[data-st]'); if (t) { e.preventDefault(); return showDisputes(t.dataset.st); }
+    const b = e.target.closest('[data-res]'); if (!b) return;
+    const card = b.closest('.dispute'); const credit = $('[data-f=credit]', card).value, note = $('[data-f=note]', card).value;
+    if (b.dataset.res === 'reject' && !note.trim()) return toast('Add a note telling the customer why', true);
+    if (b.dataset.res === 'accept' && !confirm(`Accept and record a credit of ${money(credit)}?`)) return;
+    try { await api(`/api/admin/disputes/${card.dataset.id}/resolve`, { method: 'POST', body: { decision: b.dataset.res, credit, note } }); toast('Saved'); refreshDisputeCount(); showDisputes(status); } catch (err) { fail(err); }
   };
 }
 

@@ -170,3 +170,14 @@ Choose how products are named (item name, number, or both) and the shipping prod
   status, ordered date, qty received (a number or "full"), received from, received date, best-before date, expected
   arrival and notes. **Upload receiving sheet** shows what will change and any cells it can't read before applying.
   Blank cells are left unchanged; "clear" empties a cell. Rows are matched on Item Number.
+
+## Disputes
+
+- Customers open **Report a problem** on a confirmed or invoiced order, pick the item and choose:
+  **Damaged** (cases + at least one photo, required), **Price issue** (cases, the lower price they expected, and why),
+  or **Not received** (cases only). One open report per item and type; cases can't exceed what was delivered.
+- The **Disputes** tab shows each report next to the packing record for that line: picked and packed quantities with
+  times to the second, packer, pallet, extras, when the order was marked packed, and the pallet photos, for checking
+  camera footage. A credit is suggested (cases × invoiced price, or price difference × cases for price issues).
+- The owner **accepts with a credit** or **rejects with a note**; the customer sees the outcome on their report.
+  Staff can view disputes; warehouse logins can't.

@@ -77,3 +77,21 @@ function pickFile(accept) {
     i.onchange = () => resolve(i.files[0] || null); i.click();
   });
 }
+
+// Photos from a phone camera or library, resized to 1600px JPEG before upload (keeps uploads quick and the disk small).
+function pickPhotos() {
+  return new Promise((resolve) => {
+    const i = document.createElement('input'); i.type = 'file'; i.accept = 'image/*'; i.multiple = true; i.setAttribute('capture', 'environment');
+    i.onchange = () => resolve([...i.files]); i.click();
+  });
+}
+async function shrinkPhoto(file) {
+  try {
+    const bmp = await createImageBitmap(file, { imageOrientation: 'from-image' });
+    const s = Math.min(1, 1600 / Math.max(bmp.width, bmp.height));
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * s); c.height = Math.round(bmp.height * s);
+    c.getContext('2d').drawImage(bmp, 0, 0, c.width, c.height);
+    return await new Promise((r) => c.toBlob((b) => r(b || file), 'image/jpeg', 0.82));
+  } catch { return file; }
+}
+const fmtTime = (d) => { if (!d) return ''; const x = new Date(d); return isNaN(x) ? d : x.toLocaleString('en-US', { month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit', second: '2-digit' }); };

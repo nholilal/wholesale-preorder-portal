@@ -19,6 +19,7 @@ function route() {
   const [name, id] = location.hash.slice(1).split('/');
   window.scrollTo(0, 0);
   if (ME.role === 'wholesaler' && ME.needs.length) return showOnboarding(name === 'edit').catch(fail);
+  if (name === 'dispute' && id) return showDisputes(id).catch(fail);
   if (name === 'order' && id) return showOrder(id).catch(fail);
   if (name === 'sign' && id) return showSign(id).catch(fail);
   return showHome().catch(fail);
@@ -126,6 +127,74 @@ function summaryHtml(p) {
     ${row('Portal terms', p.terms_accepted_at ? `Signed by ${esc(p.terms_name)}, ${fmtDateTime(p.terms_accepted_at)}` : '')}</div>`;
 }
 
+// ---------------- report a problem with a delivered order ----------------
+const DTYPES = { damaged: 'Damaged', price: 'Price issue', not_received: 'Not received' };
+const DSTATUS = { draft: ['open', 'Not sent'], open: ['pending', 'With us'], accepted: ['approved', 'Accepted'], rejected: ['rejected', 'Not accepted'] };
+async function showDisputes(orderId) {
+  const d = await api(`/api/my/orders/${orderId}/disputes`);
+  view.innerHTML = `
+    <a href="#" class="small">← Back</a>
+    <h1 style="margin:.3rem 0">Report a problem</h1>
+    <p class="muted" style="margin-top:0">${esc(d.order.round)} · ${esc(d.order.invoice_number || d.order.po_number || '')}. Pick the item and tell us what's wrong. We check every report against our packing records and pallet photos.</p>
+    ${d.disputes.filter((x) => x.status !== 'draft').length ? `<div class="card stack"><h2 style="margin:0">Your reports</h2>
+      ${d.disputes.filter((x) => x.status !== 'draft').map((x) => { const [c, t] = DSTATUS[x.status]; return `<div class="dispute-row">
+        <div class="row"><b style="flex:1">${esc(x.item ? x.item.name : x.sku)}</b>${badge(c, t)}</div>
+        <div class="small">${esc(DTYPES[x.type])} · ${int(x.qty)} case${x.qty === 1 ? '' : 's'}${x.type === 'price' ? ` · expected ${money(x.expected_price)} (invoiced ${money(x.item?.price)})` : ''} · sent ${fmtDateTime(x.submitted_at)}</div>
+        ${x.reason ? `<div class="small muted">${esc(x.reason)}</div>` : ''}
+        ${x.photos.length ? `<div class="thumbs">${x.photos.map((p) => `<a href="/api/my/disputes/${x.id}/photos/${p.id}" target="_blank" rel="noopener"><img src="/api/my/disputes/${x.id}/photos/${p.id}" alt="Photo"></a>`).join('')}</div>` : ''}
+        ${x.status === 'accepted' ? `<div class="small"><b>Accepted${x.credit ? `: credit ${money(x.credit)}` : ''}.</b> ${esc(x.resolution || '')}</div>` : ''}
+        ${x.status === 'rejected' ? `<div class="small"><b>Our answer:</b> ${esc(x.resolution || '')}</div>` : ''}
+      </div>`; }).join('')}</div>` : ''}
+    <form id="dform" class="card stack" style="margin-top:1rem" autocomplete="off">
+      <h2 style="margin:0">New report</h2>
+      <label class="field">Item *<select name="sku"><option value="">Choose an item…</option>${d.lines.map((l) => `<option value="${esc(l.sku)}" data-qty="${l.delivered}" data-price="${l.price}">${esc(l.name)} (${int(l.delivered)} cs at ${money(l.price)})</option>`).join('')}</select></label>
+      <div class="field">What's wrong? *
+        <div class="dtype">${Object.entries(DTYPES).map(([k, v]) => `<label><input type="radio" name="type" value="${k}"> ${v}</label>`).join('')}</div></div>
+      <div id="dfields"></div>
+      <div id="derr" class="notice bad hidden"></div>
+      <button class="primary" id="dsend" disabled>Send report</button>
+    </form>`;
+  const f = $('#dform');
+  let photos = [];
+  const fields = () => {
+    const t = f.type.value; const opt = f.sku.selectedOptions[0]; const max = opt ? Number(opt.dataset.qty) : 0;
+    $('#dsend').disabled = !(t && f.sku.value);
+    if (!t || !f.sku.value) { $('#dfields').innerHTML = ''; return; }
+    const qty = `<label class="field">${t === 'not_received' ? 'Cases not received' : t === 'damaged' ? 'Cases damaged' : 'Cases affected'} *<input name="qty" type="number" min="1" max="${max}" inputmode="numeric" value="${t === 'price' ? max : ''}"></label>`;
+    $('#dfields').innerHTML = t === 'damaged' ? `${qty}
+        <label class="field">What happened (optional)<input name="reason" maxlength="1000" placeholder="e.g. 2 cases crushed, jars broken"></label>
+        <div class="field">Photos of the damage * <span class="small muted">(at least one)</span>
+          <div class="thumbs" id="dthumbs"></div><div><button type="button" class="small" id="dphoto">Take or add photos</button></div></div>`
+      : t === 'price' ? `${qty}
+        <label class="field">Price per case you expected *<input name="expected_price" type="number" step="0.01" min="0" inputmode="decimal" placeholder="Invoiced at ${opt.dataset.price}"></label>
+        <label class="field">Why? *<input name="reason" maxlength="1000" placeholder="e.g. quoted $42.00 on the January price list"></label>`
+      : `${qty}<p class="small muted" style="margin:0">That's all we need. We'll check our packing records and pallet photos for this item.</p>`;
+    photos = [];
+    $('#dphoto')?.addEventListener('click', async () => {
+      const files = await pickPhotos(); for (const file of files) photos.push(await shrinkPhoto(file));
+      $('#dthumbs').innerHTML = photos.map((b) => `<img src="${URL.createObjectURL(b)}" alt="Photo">`).join('');
+    });
+  };
+  f.addEventListener('change', (e) => { if (['type', 'sku'].includes(e.target.name)) fields(); });
+  f.addEventListener('submit', async (e) => {
+    e.preventDefault(); $('#derr').classList.add('hidden');
+    const t = f.type.value;
+    if (t === 'damaged' && !photos.length) { $('#derr').textContent = 'Add at least one photo of the damage.'; return $('#derr').classList.remove('hidden'); }
+    const btn = $('#dsend'); btn.disabled = true; btn.textContent = 'Sending…';
+    let id = null;
+    try {
+      const r = await api(`/api/my/orders/${orderId}/disputes`, { method: 'POST', body: { sku: f.sku.value, type: t, qty: f.qty?.value, expected_price: f.expected_price?.value, reason: f.reason?.value } });
+      id = r.id;
+      for (const p of photos) await api(`/api/my/disputes/${id}/photos`, { method: 'POST', body: p });
+      await api(`/api/my/disputes/${id}/submit`, { method: 'POST', body: {} });
+      toast('Report sent. We’ll get back to you.'); showDisputes(orderId);
+    } catch (err) {
+      if (id) api(`/api/my/disputes/${id}`, { method: 'DELETE' }).catch(() => {});
+      $('#derr').textContent = err.message; $('#derr').classList.remove('hidden'); btn.disabled = false; btn.textContent = 'Send report';
+    }
+  });
+}
+
 // ---------------- home ----------------
 async function showHome() {
   const rounds = await api('/api/my/rounds');
@@ -135,6 +204,7 @@ async function showHome() {
     if (r.order_id && st && st !== 'draft') docs.push(`<a class="btn small" href="/doc?order=${r.order_id}&type=po">Purchase order</a>`);
     if (['confirmed', 'invoiced'].includes(st)) docs.push(`<a class="btn small" href="/doc?order=${r.order_id}&type=confirmation">Final order &amp; best-before dates</a>`);
     if (st === 'invoiced') docs.push(`<a class="btn small" href="/doc?order=${r.order_id}&type=invoice">Invoice ${esc(r.invoice_number)}</a>`);
+    if (['confirmed', 'invoiced'].includes(st)) docs.push(`<a class="btn small" href="#dispute/${r.order_id}">Report a problem</a>`);
     if (r.order_id && st && st !== 'draft') {
       const e = [['855', 'Acknowledgment', true], ['856', 'Ship notice', ['confirmed', 'invoiced'].includes(st)], ['810', 'Invoice', st === 'invoiced']].filter((x) => x[2]);
       docs.push(`<span class="small muted edi-links">EDI: ${e.map(([t, l]) => `<a href="/api/orders/${r.order_id}/edi/${t}" title="X12 ${t} ${l}">${t} ${l}</a>`).join(' · ')}</span>`);
