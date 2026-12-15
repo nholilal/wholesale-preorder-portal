@@ -207,3 +207,6 @@ body.staff .owner-only { display: none !important; }
   .pack-line { break-inside: avoid; background: #fff !important; }
   body.packing h2 { margin-top: .6rem; }
 }
+
+.bulkbar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; background: #fff8e6; border: 1px solid #f0d9a0; border-radius: 8px; padding: .5rem .75rem; margin-bottom: .5rem; }
+#ct tr.selected td { background: #fffbea; }

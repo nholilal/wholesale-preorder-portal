@@ -157,3 +157,14 @@ Choose how products are named (item name, number, or both) and the shipping prod
   are needed to **Mark as packed**, with the number of pallets. Packed orders are locked; the office can reopen them.
 - A full **timeline** of every action, to the second, is kept per order. The pick list can be printed with blanks for
   packed quantity, pallet and initials. Packing status shows on Wholesaler orders & invoices.
+
+## Receiving in bulk
+
+- **Select items** with the tick boxes on Consolidated order & receiving (the header box selects everything shown).
+  The bar that appears can **Mark ordered today**, mark **Received in full today** (qty received = qty to order;
+  not-available and cancelled items are skipped), or **Set dates, source or status** for all of them at once.
+  Then adjust the exceptions by hand.
+- **Excel: receiving sheet** downloads every ordered item with the yellow columns to fill in: qty to order, supplier
+  status, ordered date, qty received (a number or "full"), received from, received date, best-before date, expected
+  arrival and notes. **Upload receiving sheet** shows what will change and any cells it can't read before applying.
+  Blank cells are left unchanged; "clear" empties a cell. Rows are matched on Item Number.

@@ -165,11 +165,21 @@ async function showConsolidation() {
       <span class="spacer"></span>
       <button id="mark-ordered">Mark all as ordered today</button>
       <button id="alloc" class="accent">Allocate received stock</button>
+      <button id="x-rcv" title="Download every ordered item to fill in received quantities, sources, dates and best-before dates in Excel">Excel: receiving sheet</button>
+      <button id="up-rcv" class="primary">Upload receiving sheet</button>
       <button id="x-cons">Excel: consolidated sheet</button>
       <button id="x-sup">Excel: supplier order</button>
     </div>
+    <div id="bulkbar" class="bulkbar hidden">
+      <b id="bulk-n"></b>
+      <button class="small" data-bulk="ordered">Mark ordered today</button>
+      <button class="small primary" data-bulk="received">Received in full today</button>
+      <button class="small" data-bulk="more">Set dates, source or status…</button>
+      <button class="small link-btn" data-bulk="none" style="text-decoration:underline">Clear selection</button>
+    </div>
     <div class="table-wrap" style="max-height:calc(100vh - 220px)">
       <table id="ct"><thead><tr>
+        <th style="width:28px"><input type="checkbox" id="sel-all" title="Select all shown"></th>
         <th>Item #</th><th style="min-width:200px">Item</th><th class="num">Price</th>
         ${orders.map((o) => `<th class="num" title="${esc(o.business_name)}" style="max-width:90px;overflow:hidden;text-overflow:ellipsis">${esc(o.business_name || o.username)}</th>`).join('')}
         <th class="num">Total ordered</th><th class="num">Qty to order</th><th>Supplier status</th><th>Ordered on</th>
@@ -197,12 +207,25 @@ async function showConsolidation() {
       if (f === 'unalloc') return r.total_ordered > 0 && !r.allocated_all;
       return true;
     });
+    SHOWN = show.map((r) => r.sku);
     tbody.innerHTML = show.map(consRow).join('') || `<tr><td colspan="30" class="muted" style="padding:1.5rem">Nothing to show. ${orders.length ? '' : 'No signed orders yet.'}</td></tr>`;
   };
-  render();
+  render(); updateBulk();
   $('#q').addEventListener('input', debounce(render, 200));
+  $('#sel-all').onchange = (e) => { SHOWN.forEach((k) => (e.target.checked ? SELECTED.add(k) : SELECTED.delete(k))); $$('#ct tbody .rowsel').forEach((c) => (c.checked = e.target.checked)); updateBulk(); };
+  $('#bulkbar').onclick = (e) => {
+    const b = e.target.closest('[data-bulk]'); if (!b) return;
+    const skus = [...SELECTED];
+    if (b.dataset.bulk === 'none') { SELECTED.clear(); $$('#ct tbody .rowsel').forEach((c) => (c.checked = false)); $('#sel-all').checked = false; return updateBulk(); }
+    if (b.dataset.bulk === 'ordered') return bulkUpdate(skus, { ordered_date: isoToday() }, `Mark ${skus.length} item(s) as ordered today?`);
+    if (b.dataset.bulk === 'received') return bulkUpdate(skus, { received: 'full', received_date: isoToday() }, `Mark ${skus.length} item(s) as received in full today?\n\nQty received is set to the qty to order. Not-available and cancelled items are skipped. You can then change any that weren't received in full.`);
+    bulkDialog(skus);
+  };
+  $('#x-rcv').onclick = () => download(`/api/admin/rounds/${ROUND_ID}/export/receiving.xlsx`).catch(fail);
+  $('#up-rcv').onclick = uploadReceiving;
   $('#flt').onchange = render;
   tbody.addEventListener('change', async (e) => {
+    if (e.target.classList.contains('rowsel')) { const k = e.target.closest('tr').dataset.sku; e.target.checked ? SELECTED.add(k) : SELECTED.delete(k); return updateBulk(); }
     const el = e.target.closest('[data-f]'); if (!el) return;
     const tr = el.closest('tr'); const sku = tr.dataset.sku;
     const val = el.type === 'checkbox' ? el.checked : el.value;
@@ -217,6 +240,54 @@ async function showConsolidation() {
   $('#alloc').onclick = allocateAll;
   $('#x-cons').onclick = () => download(`/api/admin/rounds/${ROUND_ID}/export/consolidation.xlsx`).catch(fail);
   $('#x-sup').onclick = () => download(`/api/admin/rounds/${ROUND_ID}/export/supplier.xlsx`).catch(fail);
+}
+
+// ---- bulk receiving ----
+const SELECTED = new Set();
+let SHOWN = [];
+const isoToday = () => { const d = new Date(); return new Date(d.getTime() - d.getTimezoneOffset() * 6e4).toISOString().slice(0, 10); };
+function updateBulk() {
+  const n = SELECTED.size; const bar = $('#bulkbar'); if (!bar) return;
+  bar.classList.toggle('hidden', !n);
+  $('#bulk-n').textContent = `${n} selected`;
+  $$('#ct tbody tr').forEach((tr) => tr.classList.toggle('selected', SELECTED.has(tr.dataset.sku)));
+}
+async function bulkUpdate(skus, set, question) {
+  if (question && !confirm(question)) return;
+  try { const r = await api(`/api/admin/rounds/${ROUND_ID}/items/batch`, { method: 'POST', body: { skus, set } }); toast(`Updated ${r.updated} item${r.updated === 1 ? '' : 's'}`); await showConsolidation(); }
+  catch (e) { fail(e); }
+}
+function bulkDialog(skus) {
+  const d = dialog(`<div class="dlg-head"><h2>Update ${skus.length} selected item${skus.length > 1 ? 's' : ''}</h2></div><div class="dlg-body form-grid">
+    <p class="small muted full" style="margin:0">Only the fields you fill in are changed. Leave a field blank to keep each item's current value.</p>
+    <label class="field">Supplier status<select name="supplier_status"><option value="">No change</option>${Object.entries(SUPPLIER_STATUS).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
+    <label class="field">Ordered on<input type="date" name="ordered_date"></label>
+    <label class="field">Qty received<select name="received"><option value="">No change</option><option value="full">Received in full (= qty to order)</option><option value="clear">Clear (not received yet)</option></select></label>
+    <label class="field">Received from<select name="source"><option value="">No change</option>${Object.entries(SOURCES).filter(([k]) => k).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join('')}</select></label>
+    <label class="field">Received on<input type="date" name="received_date"></label>
+    <label class="field">Best-before date<input type="date" name="bb_date"></label>
+    <label class="field">Expected arrival<input type="date" name="expected_arrival"></label>
+    </div><div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>Update ${skus.length} item${skus.length > 1 ? 's' : ''}</button></div>`, { wide: true });
+  $('[data-ok]', d).onclick = async () => {
+    const set = Object.fromEntries(['supplier_status', 'ordered_date', 'received', 'source', 'received_date', 'bb_date', 'expected_arrival'].map((n) => [n, $(`[name=${n}]`, d).value]).filter(([, v]) => v));
+    if (!Object.keys(set).length) return toast('Fill in at least one field', true);
+    d.close(); bulkUpdate(skus, set);
+  };
+}
+async function uploadReceiving() {
+  const f = await pickFile('.xlsx'); if (!f) return;
+  try {
+    const p = await api(`/api/admin/rounds/${ROUND_ID}/import/receiving?preview=1`, { method: 'POST', body: f });
+    const list = (arr, max = 12) => `<ul class="flag-list small">${arr.slice(0, max).map((x) => `<li>${esc(x)}</li>`).join('')}${arr.length > max ? `<li>…and ${arr.length - max} more</li>` : ''}</ul>`;
+    const d = dialog(`<div class="dlg-head"><h2>Upload receiving sheet</h2></div><div class="dlg-body stack">
+      <div><b>${p.changes}</b> item${p.changes === 1 ? '' : 's'} will be updated from this file.</div>
+      ${p.errors.length ? `<div class="notice bad"><b>${p.errors.length} cell${p.errors.length > 1 ? 's' : ''} couldn't be read and will be skipped:</b>${list(p.errors)}</div>` : ''}
+      ${p.unknown.length ? `<div class="notice"><b>${p.unknown.length} item number${p.unknown.length > 1 ? 's aren’t' : ' isn’t'} on this round</b> and will be skipped: ${esc(p.unknown.slice(0, 15).join(', '))}${p.unknown.length > 15 ? '…' : ''}</div>` : ''}
+      </div><div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok ${p.changes ? '' : 'disabled'}>Apply ${p.changes} update${p.changes === 1 ? '' : 's'}</button></div>`, { wide: true });
+    $('[data-ok]', d).onclick = async () => {
+      try { const r = await api(`/api/admin/rounds/${ROUND_ID}/import/receiving`, { method: 'POST', body: f }); d.close(); toast(`Updated ${r.updated} item${r.updated === 1 ? '' : 's'}`); showConsolidation(); } catch (e) { fail(e); }
+    };
+  } catch (e) { fail(e); }
 }
 
 function recompute(r) {
@@ -238,7 +309,8 @@ function consRow(r) {
   const dcls = d == null ? '' : d < 0 ? 'diff-neg' : d > 0 ? 'diff-pos' : 'diff-zero';
   const actOpts = Object.fromEntries(ACTIONS.map((a) => [a, a || '—']));
   if (r.action && !ACTIONS.includes(r.action)) actOpts[r.action] = r.action;
-  return `<tr data-sku="${esc(r.sku)}" class="${r.total_ordered ? '' : 'muted'}">
+  return `<tr data-sku="${esc(r.sku)}" class="${r.total_ordered ? '' : 'muted'} ${SELECTED.has(r.sku) ? 'selected' : ''}">
+    <td><input type="checkbox" class="rowsel" ${SELECTED.has(r.sku) ? 'checked' : ''}></td>
     <td class="small">${esc(r.sku)}</td>
     <td><a href="#" data-edit-item="${esc(r.sku)}" title="Edit product details">${esc(r.name)}</a><div class="small muted">${esc(r.uom)}${r.category ? ' · ' + esc(r.category) : ''}${r.country ? ' · ' + esc(r.country) : ''}${r.flag_note ? ' · <span class="badge flag">may be discontinued</span>' : ''}</div></td>
     <td>${inp('price', r.price, 'number', 'n').replace('step="1"', 'step="0.01"' + (OWNER ? '' : ' disabled title="Only the owner can change prices"'))}</td>

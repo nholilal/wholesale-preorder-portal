@@ -1393,6 +1393,145 @@ app.put('/api/admin/rounds/:id/items/:sku', requireAdmin, wrap((req, res) => {
   res.json(db.prepare('SELECT * FROM round_items WHERE round_id = ? AND sku = ?').get(r.id, req.params.sku));
 }));
 
+// ---- receiving in bulk: update many items at once, or from an Excel sheet ----
+const SRC_KEYS = { supplier: 'supplier', 'from supplier': 'supplier', 'purchased by us': 'purchased', purchased: 'purchased', us: 'purchased', 'bought by us': 'purchased', 'our stock': 'purchased', 'warehouse stock': 'purchased', 'supplier + purchased': 'mixed', mixed: 'mixed', both: 'mixed' };
+const SRC_LABEL = { supplier: 'Supplier', purchased: 'Purchased by us', mixed: 'Supplier + purchased' };
+const STATUS_KEYS = { pending: 'pending', 'not yet ordered': 'pending', ordered: 'ordered', 'not available': 'not_available', not_available: 'not_available', cancelled: 'cancelled', canceled: 'cancelled' };
+const isoDay = (v) => /^\d{4}-\d{2}-\d{2}$/.test(String(v || '')) ? String(v) : null;
+function excelDate(v) {
+  if (v && typeof v === 'object' && 'result' in v) v = v.result;
+  if (v instanceof Date && !isNaN(v)) return v.toISOString().slice(0, 10);
+  if (typeof v === 'number' && v > 20000 && v < 80000) return new Date(Math.round((v - 25569) * 864e5)).toISOString().slice(0, 10);
+  const t = String(v ?? '').trim(); if (!t) return null;
+  let m = t.match(/^(\d{4})-(\d{1,2})-(\d{1,2})/); if (m) return `${m[1]}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`;
+  m = t.match(/^(\d{1,2})[/.-](\d{1,2})[/.-](\d{2,4})$/); if (m) { const y = m[3].length === 2 ? '20' + m[3] : m[3]; return `${y}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`; }
+  return undefined; // not a date
+}
+
+app.post('/api/admin/rounds/:id/items/batch', requireAdmin, wrap((req, res) => {
+  const c = consolidation(req.params.id);
+  const b = req.body || {}; const set = b.set || {};
+  const skus = Array.isArray(b.skus) ? b.skus.map(String) : [];
+  if (!skus.length) throw new HttpError(400, 'Select at least one item');
+  const bySku = new Map(c.rows.map((r) => [r.sku, r]));
+  const day = (k) => { if (!(k in set) || set[k] === '' || set[k] == null) return undefined; const d = isoDay(set[k]); if (!d) throw new HttpError(400, `Pick a valid date for ${k.replace('_', ' ')}`); return d; };
+  const ordered = day('ordered_date'), received = day('received_date'), bb = day('bb_date'), arrival = day('expected_arrival');
+  if (set.supplier_status && !STATUS_LABEL[set.supplier_status]) throw new HttpError(400, 'Unknown supplier status');
+  if (set.source && !SRC_LABEL[set.source]) throw new HttpError(400, 'Unknown source');
+  let n = 0;
+  db.transaction(() => {
+    for (const sku of skus) {
+      const r = bySku.get(sku); if (!r) continue;
+      const u = {};
+      if (set.supplier_status) u.supplier_status = set.supplier_status;
+      if (ordered) { u.ordered_date = ordered; if (!set.supplier_status && r.supplier_status === 'pending') u.supplier_status = 'ordered'; }
+      if ((u.supplier_status === 'ordered' || ordered) && r.qty_to_order == null && r.total_ordered) u.qty_to_order = r.total_ordered;
+      if (set.received === 'full') {
+        if (['not_available', 'cancelled'].includes(u.supplier_status || r.supplier_status)) continue;
+        u.qty_received = r.qty_to_order_eff || 0;
+        if ((u.supplier_status || r.supplier_status) === 'pending') u.supplier_status = 'ordered';
+        if (!received && !r.received_date) u.received_date = today();
+      } else if (set.received === 'clear') { u.qty_received = null; u.received_date = null; }
+      if (received) u.received_date = received;
+      if (set.source) u.source = set.source;
+      if (bb) u.bb_date = bb;
+      if (arrival) u.expected_arrival = arrival;
+      const keys = Object.keys(u); if (!keys.length) continue;
+      db.prepare(`UPDATE round_items SET ${keys.map((k) => k + ' = ?').join(', ')} WHERE round_id = ? AND sku = ?`).run(...keys.map((k) => u[k]), c.round.id, sku);
+      n++;
+    }
+  })();
+  log(`Bulk update of ${n} item(s) by ${req.user.contact_name || req.user.username}: ${Object.entries(set).filter(([, v]) => v).map(([k, v]) => `${k}=${v}`).join(', ')}`, { round_id: c.round.id });
+  res.json({ updated: n });
+}));
+
+app.get('/api/admin/rounds/:id/export/receiving.xlsx', requireAdmin, wrap(async (req, res) => {
+  const c = consolidation(req.params.id);
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Receiving', { views: [{ state: 'frozen', ySplit: 1, xSplit: 2 }] });
+  const cols = [['Item Number', 12], ['Item Name', 38], ['Unit of Measure', 20], ['Customers ordered', 11], ['Qty to order', 10], ['Supplier status', 16], ['Ordered date', 13],
+    ['Qty received', 11], ['Received from', 20], ['Received date', 13], ['Best-before date', 14], ['Expected arrival', 14], ['Notes', 30]];
+  ws.columns = cols.map(([header, width]) => ({ header, width }));
+  ws.getRow(1).font = { bold: true }; ws.getRow(1).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFE8F0EA' } };
+  const d = (iso) => (iso ? new Date(iso + 'T00:00:00Z') : null);
+  for (const r of c.rows) {
+    if (!(r.total_ordered > 0 || r.qty_received != null)) continue;
+    ws.addRow([r.sku, r.name, r.uom, r.total_ordered, r.qty_to_order_eff, STATUS_LABEL[r.supplier_status] || r.supplier_status, d(r.ordered_date),
+      r.qty_received, SRC_LABEL[r.source] || '', d(r.received_date), d(r.bb_date), d(r.expected_arrival), r.action_notes || '']);
+  }
+  const last = ws.rowCount;
+  for (const col of [7, 10, 11, 12]) ws.getColumn(col).numFmt = 'mm/dd/yyyy';
+  for (let i = 2; i <= last; i++) {
+    ws.getCell(i, 6).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Not yet ordered,Ordered,Not available,Cancelled"'] };
+    ws.getCell(i, 9).dataValidation = { type: 'list', allowBlank: true, formulae: ['"Supplier,Purchased by us,Supplier + purchased"'] };
+    for (const col of [5, 7, 8, 9, 10, 11, 12, 13]) ws.getCell(i, col).fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: 'FFFFFBEA' } };
+  }
+  const help = wb.addWorksheet('How to use');
+  ['Fill in the yellow columns, save, and upload this file on Consolidated order → Upload receiving sheet.',
+    'Blank cells are left as they are in the app. Type "clear" to empty a cell.',
+    'Qty received: a number of cases, or "full" for the full Qty to order.',
+    'Received from: Supplier, Purchased by us, or Supplier + purchased.',
+    'Dates: any normal date, e.g. 12/01/2027.',
+    'Don\'t change the Item Number column; rows are matched on it. Other columns (names, customer totals) are ignored.'].forEach((t) => help.addRow([t]));
+  help.getColumn(1).width = 110;
+  await sendWorkbook(res, wb, `${safe(c.round.name)}-receiving.xlsx`);
+}));
+
+app.post('/api/admin/rounds/:id/import/receiving', requireAdmin, express.raw({ type: '*/*', limit: '15mb' }), wrap(async (req, res) => {
+  const c = consolidation(req.params.id);
+  const bySku = new Map(c.rows.map((r) => [normSku(r.sku), r]));
+  const H = { sku: ['item number', 'item no', 'sku', 'item #', 'item code'], qty_to_order: ['qty to order', 'quantity to order', 'cases to order'], supplier_status: ['supplier status', 'status'],
+    ordered_date: ['ordered date', 'date ordered', 'ordered on', 'order date'], qty_received: ['qty received', 'quantity received', 'received qty', 'cases received', 'received'],
+    source: ['received from', 'source', 'from'], received_date: ['received date', 'date received', 'received on'], bb_date: ['best-before date', 'best before date', 'best-before', 'best before', 'bb date', 'bb', 'expiry', 'expiry date'],
+    expected_arrival: ['expected arrival', 'arrival date', 'eta'], action_notes: ['notes', 'note', 'action notes'] };
+  let cols = null; const changes = []; const errors = []; const unknown = [];
+  await streamSheets(req.body, (i) => {
+    if (i > 0) return null;
+    return { row(v, rn) {
+      if (!cols) {
+        if (rn > 15) return;
+        const map = {};
+        v.forEach((val, cn) => { const t = cellTxt(val).trim().toLowerCase().replace(/\s+/g, ' '); for (const [k, names] of Object.entries(H)) if (!map[k] && names.includes(t)) map[k] = cn; });
+        if (map.sku && Object.keys(map).length > 1) cols = map;
+        return;
+      }
+      const sku = normSku(cellTxt(v[cols.sku])); if (!sku) return;
+      const r = bySku.get(sku); if (!r) { unknown.push(sku); return; }
+      const u = {}; const bad = (msg) => errors.push(`Row ${rn} (${sku}): ${msg}`);
+      const raw = (k) => (cols[k] ? v[cols[k]] : undefined);
+      const txt = (k) => cellTxt(raw(k)).trim();
+      for (const k of ['qty_to_order', 'qty_received']) {
+        const t = txt(k); if (!t) continue;
+        if (t.toLowerCase() === 'clear') { u[k] = null; continue; }
+        if (k === 'qty_received' && /^(full|all|in full)$/i.test(t)) { u[k] = r.qty_to_order_eff || 0; continue; }
+        const n = Number(t); if (!Number.isInteger(n) || n < 0) { bad(`"${t}" isn't a whole number of cases`); continue; }
+        u[k] = n;
+      }
+      const st = txt('supplier_status').toLowerCase(); if (st) { if (STATUS_KEYS[st]) u.supplier_status = STATUS_KEYS[st]; else bad(`unknown supplier status "${txt('supplier_status')}"`); }
+      const so = txt('source').toLowerCase(); if (so) { if (so === 'clear') u.source = null; else if (SRC_KEYS[so]) u.source = SRC_KEYS[so]; else bad(`unknown "Received from" value "${txt('source')}"`); }
+      for (const k of ['ordered_date', 'received_date', 'bb_date', 'expected_arrival']) {
+        const rv = raw(k); const t = cellTxt(rv).trim(); if (!t) continue;
+        if (t.toLowerCase() === 'clear') { u[k] = null; continue; }
+        const dd = excelDate(rv); if (dd) u[k] = dd; else bad(`"${t}" isn't a date`);
+      }
+      const nt = txt('action_notes'); if (nt) u.action_notes = nt.toLowerCase() === 'clear' ? null : nt.slice(0, 500);
+      if ('qty_received' in u && u.qty_received != null && !('received_date' in u) && !r.received_date) u.received_date = today();
+      if ('qty_received' in u && u.qty_received != null && (u.supplier_status || r.supplier_status) === 'pending') u.supplier_status = 'ordered';
+      if ('qty_received' in u && u.qty_received == null && !('received_date' in u)) u.received_date = null;
+      if ('qty_to_order' in u && r.qty_to_order == null && u.qty_to_order === r.qty_to_order_eff) delete u.qty_to_order; // just showing the default
+      const diff = Object.keys(u).filter((k) => (u[k] ?? null) !== (r[k] ?? null));
+      if (diff.length) changes.push({ sku: r.sku, u: Object.fromEntries(diff.map((k) => [k, u[k]])) });
+    } };
+  });
+  if (!cols) throw new HttpError(400, 'Could not find the columns. Use the receiving sheet downloaded from this page: it needs an "Item Number" column plus columns such as "Qty received" or "Best-before date".');
+  if (req.query.preview === '1') return res.json({ preview: true, changes: changes.length, errors, unknown });
+  db.transaction(() => {
+    for (const ch of changes) { const ks = Object.keys(ch.u); db.prepare(`UPDATE round_items SET ${ks.map((k) => k + ' = ?').join(', ')} WHERE round_id = ? AND sku = ?`).run(...ks.map((k) => ch.u[k]), c.round.id, ch.sku); }
+  })();
+  log(`Receiving sheet uploaded by ${req.user.contact_name || req.user.username}: ${changes.length} item(s) updated${errors.length ? `, ${errors.length} problem(s)` : ''}`, { round_id: c.round.id });
+  res.json({ updated: changes.length, errors, unknown });
+}));
+
 // Mark every ordered-but-pending line as ordered with the supplier today
 app.post('/api/admin/rounds/:id/mark-ordered', requireAdmin, wrap((req, res) => {
   const c = consolidation(req.params.id);
