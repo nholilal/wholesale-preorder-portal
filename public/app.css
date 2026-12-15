@@ -210,3 +210,12 @@ body.staff .owner-only { display: none !important; }
 
 .bulkbar { position: sticky; top: 0; z-index: 5; display: flex; flex-wrap: wrap; gap: .5rem; align-items: center; background: #fff8e6; border: 1px solid #f0d9a0; border-radius: 8px; padding: .5rem .75rem; margin-bottom: .5rem; }
 #ct tr.selected td { background: #fffbea; }
+
+.bar.two span.pick { background: #6b8fd6; }
+.pack-line.picked { background: #eef3fc; border-color: #c9d8f3; }
+.pack-inputs.two { grid-template-columns: minmax(0, 1fr) auto; }
+.stage-done { margin-top: .3rem; }
+.stage-tag { margin-top: .2rem; font-weight: 600; color: var(--muted); }
+.pack-line.picked .stage-tag { color: #2f5bb5; }
+.pack-line.done .stage-tag { color: var(--good); }
+.accent-btn { background: var(--brand-2); }

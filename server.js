@@ -826,8 +826,9 @@ function packOrder(id) {
 }
 function packDetail(id) {
   const o = packOrder(id);
-  const lines = db.prepare(`SELECT l.sku, l.final_qty, l.packed_qty, l.packed_at, l.pallet, l.pack_note, i.name, i.pack, i.uom, i.bb_date, i.category, p.contact_name AS packed_by_name
-    FROM order_lines l JOIN round_items i ON i.round_id = ? AND i.sku = l.sku LEFT JOIN users p ON p.id = l.packed_by
+  const lines = db.prepare(`SELECT l.sku, l.final_qty, l.picked_qty, l.picked_at, l.pick_note, l.packed_qty, l.packed_at, l.pallet, l.pack_note,
+      i.name, i.pack, i.uom, i.bb_date, i.category, p.contact_name AS packed_by_name, k.contact_name AS picked_by_name
+    FROM order_lines l JOIN round_items i ON i.round_id = ? AND i.sku = l.sku LEFT JOIN users p ON p.id = l.packed_by LEFT JOIN users k ON k.id = l.picked_by
     WHERE l.order_id = ? ORDER BY i.sort`).all(o.round_id, o.id);
   const extras = db.prepare('SELECT e.*, u.contact_name AS by_name FROM pack_extras e LEFT JOIN users u ON u.id = e.user_id WHERE e.order_id = ? ORDER BY e.id').all(o.id);
   const photos = db.prepare('SELECT p.id, p.caption, p.size, p.at, u.contact_name AS by_name FROM pack_photos p LEFT JOIN users u ON u.id = p.user_id WHERE p.order_id = ? ORDER BY p.id').all(o.id);
@@ -838,8 +839,10 @@ function packDetail(id) {
     customer: { name: o.business_name, contact: o.contact_name, phone: o.phone, address: o.address, account_code: o.account_code },
     lines: toPick, not_shipping: lines.filter((l) => !(l.final_qty > 0)).map((l) => ({ sku: l.sku, name: l.name })),
     extras, photos, events,
-    progress: { lines: toPick.length, confirmed: toPick.filter((l) => l.packed_qty != null).length, cases: toPick.reduce((a, l) => a + l.final_qty, 0), packed_cases: toPick.reduce((a, l) => a + (l.packed_qty || 0), 0),
-      differences: toPick.filter((l) => l.packed_qty != null && l.packed_qty !== l.final_qty).length } };
+    progress: { lines: toPick.length, picked: toPick.filter((l) => l.picked_qty != null).length, confirmed: toPick.filter((l) => l.packed_qty != null).length,
+      cases: toPick.reduce((a, l) => a + l.final_qty, 0), picked_cases: toPick.reduce((a, l) => a + (l.picked_qty || 0), 0), packed_cases: toPick.reduce((a, l) => a + (l.packed_qty || 0), 0),
+      picked_at: toPick.length && toPick.every((l) => l.picked_at) ? toPick.map((l) => l.picked_at).sort().pop() : null,
+      differences: toPick.filter((l) => (l.packed_qty != null && l.packed_qty !== l.final_qty) || (l.picked_qty != null && l.picked_qty !== l.final_qty)).length } };
 }
 const assertPackable = (o) => { if (o.packing_status === 'packed') throw new HttpError(400, 'This order is marked as packed. Ask the office to reopen it to make changes.'); };
 const startPacking = (o, userId) => { if (o.packing_status === 'not_started') { db.prepare("UPDATE orders SET packing_status = 'in_progress', packing_started_at = ? WHERE id = ?").run(nowIso(), o.id); packEvent(o.id, userId, 'started'); } };
@@ -849,6 +852,7 @@ app.get('/api/pack/orders', requirePacker, (req, res) => {
       COALESCE(o.delivery_date, r.expected_arrival) AS delivery_date,
       (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id AND final_qty > 0) AS lines,
       (SELECT COALESCE(SUM(final_qty),0) FROM order_lines WHERE order_id = o.id) AS cases,
+      (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id AND final_qty > 0 AND picked_qty IS NOT NULL) AS picked,
       (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id AND final_qty > 0 AND packed_qty IS NOT NULL) AS confirmed
     FROM orders o JOIN users u ON u.id = o.user_id JOIN rounds r ON r.id = o.round_id
     WHERE o.status IN ('confirmed','invoiced') AND (o.packing_status != 'packed' OR o.packed_at >= ?)
@@ -857,21 +861,46 @@ app.get('/api/pack/orders', requirePacker, (req, res) => {
 });
 app.get('/api/pack/orders/:id', requirePacker, wrap((req, res) => res.json(packDetail(req.params.id))));
 
+// step 1: picked off the shelf
+app.post('/api/pack/orders/:id/lines/:sku/pick', requirePacker, wrap((req, res) => {
+  const o = packOrder(req.params.id); assertPackable(o);
+  const l = db.prepare('SELECT * FROM order_lines WHERE order_id = ? AND sku = ?').get(o.id, req.params.sku);
+  if (!l || !(l.final_qty > 0)) throw new HttpError(404, 'That item isn\'t on this pick list');
+  const b = req.body || {};
+  if (b.undo === true) {
+    if (l.packed_qty != null) throw new HttpError(400, 'Undo the packed confirmation first.');
+    db.prepare('UPDATE order_lines SET picked_qty = NULL, picked_at = NULL, picked_by = NULL, pick_note = NULL WHERE order_id = ? AND sku = ?').run(o.id, l.sku);
+    packEvent(o.id, req.user.id, 'pick_undone', l.sku, null, null);
+    return res.json({ ok: true, at: null });
+  }
+  const qty = parseInt(b.picked_qty, 10);
+  if (!(qty >= 0 && qty <= 100000)) throw new HttpError(400, 'Enter the number of cases picked');
+  const note = strOrNull(b.note);
+  if (qty !== l.final_qty && !note) throw new HttpError(400, `You picked ${qty} but the order says ${l.final_qty}. Add a note saying why (e.g. "only 3 on the shelf").`);
+  startPacking(o, req.user.id);
+  const at = nowIso();
+  db.prepare('UPDATE order_lines SET picked_qty = ?, picked_at = ?, picked_by = ?, pick_note = ? WHERE order_id = ? AND sku = ?').run(qty, at, req.user.id, note, o.id, l.sku);
+  packEvent(o.id, req.user.id, 'line_picked', l.sku, qty, note);
+  res.json({ ok: true, at });
+}));
+
+// step 2: packed onto a pallet
 app.post('/api/pack/orders/:id/lines/:sku', requirePacker, wrap((req, res) => {
   const o = packOrder(req.params.id); assertPackable(o);
   const l = db.prepare('SELECT * FROM order_lines WHERE order_id = ? AND sku = ?').get(o.id, req.params.sku);
   if (!l || !(l.final_qty > 0)) throw new HttpError(404, 'That item isn\'t on this pick list');
   const b = req.body || {};
   const undo = b.undo === true;
+  if (!undo && l.picked_qty == null) throw new HttpError(400, 'Confirm this line as picked first.');
   const qty = undo ? null : parseInt(b.packed_qty, 10);
   if (!undo && !(qty >= 0 && qty <= 100000)) throw new HttpError(400, 'Enter the number of cases packed');
   const note = strOrNull(b.note);
-  if (!undo && qty !== l.final_qty && !note) throw new HttpError(400, `You packed ${qty} but the order says ${l.final_qty}. Add a note saying why (e.g. "2 cases damaged").`);
+  if (!undo && qty !== l.picked_qty && !note) throw new HttpError(400, `You packed ${qty} but ${l.picked_qty} were picked. Add a note saying why (e.g. "1 case damaged").`);
   startPacking(o, req.user.id);
   const at = nowIso();
   db.prepare('UPDATE order_lines SET packed_qty = ?, packed_at = ?, packed_by = ?, pallet = ?, pack_note = ? WHERE order_id = ? AND sku = ?')
     .run(qty, undo ? null : at, undo ? null : req.user.id, undo ? null : strOrNull(b.pallet), undo ? null : note, o.id, l.sku);
-  packEvent(o.id, req.user.id, undo ? 'line_undone' : 'line_confirmed', l.sku, qty, undo ? null : [b.pallet ? `pallet ${b.pallet}` : '', note || ''].filter(Boolean).join(' · ') || null);
+  packEvent(o.id, req.user.id, undo ? 'line_undone' : 'line_packed', l.sku, qty, undo ? null : [b.pallet ? `pallet ${b.pallet}` : '', note || ''].filter(Boolean).join(' · ') || null);
   res.json({ ok: true, at: undo ? null : at });
 }));
 
@@ -937,7 +966,7 @@ app.post('/api/pack/orders/:id/complete', requirePacker, wrap((req, res) => {
   const o = packOrder(req.params.id); assertPackable(o);
   const d = packDetail(o.id);
   const left = d.lines.filter((l) => l.packed_qty == null);
-  if (left.length) throw new HttpError(400, `${left.length} line${left.length > 1 ? 's are' : ' is'} not confirmed yet: ${left.slice(0, 3).map((l) => l.name).join(', ')}${left.length > 3 ? '…' : ''}`);
+  if (left.length) throw new HttpError(400, `${left.length} line${left.length > 1 ? 's are' : ' is'} not packed yet: ${left.slice(0, 3).map((l) => l.name).join(', ')}${left.length > 3 ? '…' : ''}`);
   if (!d.photos.length) throw new HttpError(400, 'Add at least one photo of the pallet(s) before finishing.');
   const pallets = parseInt((req.body || {}).pallets, 10);
   if (!(pallets >= 1 && pallets <= 99)) throw new HttpError(400, 'Enter how many pallets');

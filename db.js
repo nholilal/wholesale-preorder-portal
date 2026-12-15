@@ -188,6 +188,13 @@ addColumn('order_lines', 'packed_at', 'TEXT');
 addColumn('order_lines', 'packed_by', 'INTEGER');
 addColumn('order_lines', 'pallet', 'TEXT');
 addColumn('order_lines', 'pack_note', 'TEXT');
+// picking is its own step before packing
+addColumn('order_lines', 'picked_qty', 'INTEGER');
+addColumn('order_lines', 'picked_at', 'TEXT');
+addColumn('order_lines', 'picked_by', 'INTEGER');
+addColumn('order_lines', 'pick_note', 'TEXT');
+// lines packed before picking was a separate step count as picked at the same moment
+db.prepare('UPDATE order_lines SET picked_qty = packed_qty, picked_at = packed_at, picked_by = packed_by WHERE packed_qty IS NOT NULL AND picked_qty IS NULL').run();
 addColumn('orders', 'packing_status', "TEXT NOT NULL DEFAULT 'not_started'"); // not_started | in_progress | packed
 addColumn('orders', 'packing_started_at', 'TEXT');
 addColumn('orders', 'packed_at', 'TEXT');

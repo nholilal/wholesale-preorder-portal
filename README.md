@@ -150,8 +150,10 @@ Choose how products are named (item name, number, or both) and the shipping prod
 
 - **Warehouse logins** (Team → Add team member → Warehouse) see only the Packing screen at `/packing`.
 - Every **confirmed final order** appears as a **pick list**: item, code, unit, best-before and cases to pick.
-  Packers confirm each line with the cases packed and pallet number. The time (to the second) and the packer are
-  recorded for checking camera footage. A quantity different from the order needs a reason.
+  Each line has two confirmations: **Picked** (cases taken off the shelf) and then **Packed** (cases put on a pallet,
+  with the pallet number). Each records the quantity, the time to the second and who did it, for checking camera
+  footage. Picking a different quantity from the order, or packing a different quantity from what was picked, needs a
+  reason. A line can only be packed after it's picked.
 - **Extra items** (e.g. from warehouse stock, a substitute) can be added with where they came from and a note.
 - **Pallet photos** are taken on the phone (resized to 1600px before upload). At least one photo and all lines confirmed
   are needed to **Mark as packed**, with the number of pallets. Packed orders are locked; the office can reopen them.

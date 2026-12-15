@@ -38,8 +38,8 @@ async function showList(packed) {
       return `<a class="card pack-card" href="#order/${o.id}">
         <div class="row"><b style="flex:1">${esc(o.business_name)}</b>${badge(cls, txt)}</div>
         <div class="small muted">${esc(o.po_number || 'Order ' + o.id)} · ${esc(o.round_name)}${o.delivery_date ? ' · deliver ' + fmtDate(o.delivery_date) : ''}</div>
-        <div class="small">${int(o.lines)} lines · ${int(o.cases)} cases${o.packing_status === 'packed' ? ` · ${int(o.pallet_count)} pallet${o.pallet_count === 1 ? '' : 's'} · packed ${fmtTime(o.packed_at)}` : ` · ${int(o.confirmed)} of ${int(o.lines)} confirmed`}</div>
-        ${o.packing_status !== 'packed' && o.lines ? `<div class="bar"><span style="width:${Math.round((o.confirmed / o.lines) * 100)}%"></span></div>` : ''}
+        <div class="small">${int(o.lines)} lines · ${int(o.cases)} cases${o.packing_status === 'packed' ? ` · ${int(o.pallet_count)} pallet${o.pallet_count === 1 ? '' : 's'} · packed ${fmtTime(o.packed_at)}` : ` · picked ${int(o.picked)}/${int(o.lines)} · packed ${int(o.confirmed)}/${int(o.lines)}`}</div>
+        ${o.packing_status !== 'packed' && o.lines ? `<div class="bar two"><span class="pick" style="width:${Math.round((o.picked / o.lines) * 100)}%"></span></div><div class="bar"><span style="width:${Math.round((o.confirmed / o.lines) * 100)}%"></span></div>` : ''}
       </a>`; }).join('')}</div>` : `<p class="muted">${packed ? 'Nothing packed in the last 30 days.' : 'No confirmed orders waiting to be packed.'}</p>`}`;
 }
 
@@ -55,11 +55,14 @@ async function showPack(id) {
     <div class="small muted">${esc(o.po_number || 'Order ' + o.id)}${o.customer_ref ? ' · their PO ' + esc(o.customer_ref) : ''} · ${esc(o.round_name)}${o.delivery_date ? ' · deliver ' + fmtDate(o.delivery_date) : ''}</div>
     ${c.address ? `<div class="small" style="white-space:pre-wrap;margin-top:.2rem">${esc(c.address)}${c.phone ? ' · ' + esc(c.phone) : ''}</div>` : ''}
     <div class="card pack-progress" style="margin:1rem 0">
-      <div class="row"><b style="flex:1">${int(p.confirmed)} of ${int(p.lines)} lines confirmed</b><span class="small">${int(p.packed_cases)} of ${int(p.cases)} cases</span></div>
+      <div class="row"><b style="flex:1">1. Picked: ${int(p.picked)} of ${int(p.lines)} lines</b><span class="small">${int(p.picked_cases)} of ${int(p.cases)} cases</span></div>
+      <div class="bar two"><span class="pick" style="width:${p.lines ? Math.round((p.picked / p.lines) * 100) : 0}%"></span></div>
+      ${p.picked_at ? `<div class="small muted">All picked by ${fmtTime(p.picked_at)}</div>` : ''}
+      <div class="row" style="margin-top:.5rem"><b style="flex:1">2. Packed: ${int(p.confirmed)} of ${int(p.lines)} lines</b><span class="small">${int(p.packed_cases)} of ${int(p.cases)} cases</span></div>
       <div class="bar"><span style="width:${p.lines ? Math.round((p.confirmed / p.lines) * 100) : 0}%"></span></div>
-      ${p.differences ? `<div class="small" style="color:var(--bad);margin-top:.3rem">${p.differences} line${p.differences > 1 ? 's' : ''} packed differently from the order</div>` : ''}
+      ${p.differences ? `<div class="small" style="color:var(--bad);margin-top:.3rem">${p.differences} line${p.differences > 1 ? 's' : ''} picked or packed differently from the order</div>` : ''}
       <div class="row no-print" style="margin-top:.5rem"><button class="small" onclick="window.print()">Print pick list</button>
-        ${locked ? '' : '<label class="row small"><input type="checkbox" id="hide-done"> Hide confirmed lines</label>'}</div>
+        ${locked ? '' : '<label class="row small"><input type="checkbox" id="hide-done"> Hide packed lines</label>'}</div>
     </div>
     ${locked ? `<div class="notice good" style="margin-bottom:1rem"><b>Packed</b> by ${esc(o.packed_by_name || '')} at ${fmtTime(o.packed_at)} · ${int(o.pallet_count)} pallet${o.pallet_count === 1 ? '' : 's'}${o.pack_note ? `<div>${esc(o.pack_note)}</div>` : ''}
       ${ME.role !== 'warehouse' ? '<div style="margin-top:.4rem"><button class="small" id="reopen">Reopen packing</button></div>' : ''}</div>` : ''}
@@ -103,26 +106,32 @@ async function showPack(id) {
   $('#lines').addEventListener('click', async (e) => {
     const card = e.target.closest('.pack-line'); if (!card) return;
     const sku = card.dataset.sku;
-    if (e.target.closest('[data-all]')) { $('[name=packed]', card).value = card.dataset.final; return; }
-    if (e.target.closest('[data-change]')) {
-      if (!confirm('Undo this confirmation so the line can be counted again? The timeline keeps a record.')) return;
-      try { await api(`/api/pack/orders/${id}/lines/${encodeURIComponent(sku)}`, { method: 'POST', body: { undo: true } }); showPack(id); } catch (err) { fail(err); }
+    const url = `/api/pack/orders/${id}/lines/${encodeURIComponent(sku)}`;
+    const reload = async () => { const y = window.scrollY; await showPack(id); window.scrollTo(0, y); };
+    const undo = e.target.closest('[data-undo]');
+    if (undo) {
+      const what = undo.dataset.undo;
+      if (!confirm(`Undo the ${what} confirmation? The timeline keeps a record.`)) return;
+      try { await api(what === 'picked' ? url + '/pick' : url, { method: 'POST', body: { undo: true } }); reload(); } catch (err) { fail(err); }
       return;
     }
-    if (e.target.closest('[data-confirm]')) {
-      const packed = $('[name=packed]', card).value, pallet = $('[name=pallet]', card).value, note = $('[name=note]', card).value;
-      if (packed !== card.dataset.final && !note.trim()) { $('.diff-note', card).classList.remove('hidden'); $('[name=note]', card).focus(); return toast('Packed differs from the order: add a note saying why', true); }
-      try {
-        const r = await api(`/api/pack/orders/${id}/lines/${encodeURIComponent(sku)}`, { method: 'POST', body: { packed_qty: packed, pallet, note } });
-        LAST_PALLET = pallet || LAST_PALLET;
-        toast(`Confirmed at ${fmtTime(r.at)}`);
-        const y = window.scrollY; await showPack(id); window.scrollTo(0, y);
-      } catch (err) { fail(err); }
-    }
+    const step = e.target.closest('[data-step-confirm]'); if (!step) return;
+    const isPick = step.dataset.stepConfirm === 'pick';
+    const qty = $(`[name=${isPick ? 'picked' : 'packed'}]`, card).value, note = $('[name=note]', card)?.value || '';
+    const expect = isPick ? card.dataset.final : card.dataset.picked;
+    if (qty !== expect && !note.trim()) { $('.diff-note', card).classList.remove('hidden'); $('[name=note]', card).focus(); return toast(`${isPick ? 'Picked differs from the order' : 'Packed differs from what was picked'}: add a note saying why`, true); }
+    try {
+      const pallet = isPick ? undefined : $('[name=pallet]', card).value;
+      const r = await api(isPick ? url + '/pick' : url, { method: 'POST', body: isPick ? { picked_qty: qty, note } : { packed_qty: qty, pallet, note } });
+      if (!isPick) LAST_PALLET = pallet || LAST_PALLET;
+      toast(`${isPick ? 'Picked' : 'Packed'} at ${fmtTime(r.at)}`);
+      reload();
+    } catch (err) { fail(err); }
   });
   $('#lines').addEventListener('input', (e) => {
-    const card = e.target.closest('.pack-line'); if (!card || e.target.name !== 'packed') return;
-    $('.diff-note', card).classList.toggle('hidden', e.target.value === card.dataset.final);
+    const card = e.target.closest('.pack-line'); if (!card || !['picked', 'packed'].includes(e.target.name)) return;
+    const expect = e.target.name === 'picked' ? card.dataset.final : card.dataset.picked;
+    $('.diff-note', card)?.classList.toggle('hidden', e.target.value === expect);
   });
   $('#hide-done')?.addEventListener('change', (e) => { $$('#lines .pack-line.done').forEach((x) => x.classList.toggle('hidden', e.target.checked)); });
   $('#reopen')?.addEventListener('click', async () => {
@@ -168,22 +177,34 @@ async function showPack(id) {
     } catch (err) { $('#finish-msg').innerHTML = `<div class="notice bad">${esc(err.message)}</div>`; }
   });
 }
-const EVENT_TEXT = { started: 'Started packing', line_confirmed: 'Confirmed', line_undone: 'Undid confirmation of', extra_added: 'Added extra', extra_removed: 'Removed extra', photo_added: 'Added photo', photo_removed: 'Removed photo', packed: 'Marked as packed, pallets', reopened: 'Reopened' };
+const EVENT_TEXT = { started: 'Started', line_picked: 'Picked', pick_undone: 'Undid picked for', line_packed: 'Packed', line_confirmed: 'Packed', line_undone: 'Undid confirmation of', extra_added: 'Added extra', extra_removed: 'Removed extra', photo_added: 'Added photo', photo_removed: 'Removed photo', packed: 'Marked as packed, pallets', reopened: 'Reopened' };
 
 function lineHtml(l, locked) {
-  const done = l.packed_qty != null;
-  const diff = done && l.packed_qty !== l.final_qty;
-  return `<div class="card pack-line ${done ? 'done' : ''} ${diff ? 'diff' : ''}" data-sku="${esc(l.sku)}" data-final="${l.final_qty}">
-    <div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(l.name)}</b><div class="small muted">${esc(l.sku)}${l.uom ? ' · ' + esc(l.uom) : ''}${l.bb_date ? ' · BB ' + fmtDate(l.bb_date) : ''}</div></div>
-      <div class="pick-qty"><span class="small muted">Pick</span><b>${int(l.final_qty)}</b><span class="small muted">cases</span></div></div>
-    ${done ? `<div class="small" style="margin-top:.3rem">${diff ? '<b style="color:var(--bad)">' : '<b style="color:var(--good)">'}✓ Packed ${int(l.packed_qty)}</b>${l.pallet ? ' · pallet ' + esc(l.pallet) : ''} · ${fmtTime(l.packed_at)} · ${esc(l.packed_by_name || '')}${l.pack_note ? `<div>${esc(l.pack_note)}</div>` : ''}</div>
-      ${locked ? '' : '<div class="no-print"><button class="small link-btn" data-change style="text-decoration:underline">Change</button></div>'}`
-    : locked ? '' : `<div class="pack-inputs no-print">
-      <label class="field">Packed<input name="packed" type="number" min="0" inputmode="numeric" value="${l.final_qty}"></label>
+  const picked = l.picked_qty != null, packed = l.packed_qty != null;
+  const pickDiff = picked && l.picked_qty !== l.final_qty;
+  const packDiff = packed && l.packed_qty !== l.picked_qty;
+  const stamp = (ok, label, qty, at, by, extra, note) => `<div class="small stage-done">${ok ? '<b style="color:var(--good)">' : '<b style="color:var(--bad)">'}✓ ${label} ${int(qty)}</b>${extra || ''} · ${fmtTime(at)} · ${esc(by || '')}${note ? `<div>${esc(note)}</div>` : ''}</div>`;
+  let body = '';
+  if (picked) body += stamp(!pickDiff, 'Picked', l.picked_qty, l.picked_at, l.picked_by_name, '', l.pick_note);
+  if (packed) body += stamp(!packDiff && !pickDiff, 'Packed', l.packed_qty, l.packed_at, l.packed_by_name, l.pallet ? ' · pallet ' + esc(l.pallet) : '', l.pack_note);
+  if (!locked) {
+    if (!picked) body += `<div class="pack-inputs two no-print"><label class="field">Picked<input name="picked" type="number" min="0" inputmode="numeric" value="${l.final_qty}"></label>
+      <button class="primary" data-step-confirm="pick">Picked ✓</button></div>
+      <label class="field diff-note hidden no-print">Why is it different? *<input name="note" placeholder="e.g. only 3 on the shelf"></label>`;
+    else if (!packed) body += `<div class="pack-inputs no-print"><label class="field">Packed<input name="packed" type="number" min="0" inputmode="numeric" value="${l.picked_qty}"></label>
       <label class="field">Pallet<input name="pallet" inputmode="numeric" value="${esc(LAST_PALLET)}"></label>
-      <button class="primary" data-confirm>Confirm ✓</button></div>
-      <label class="field diff-note hidden no-print">Why is it different? *<input name="note" placeholder="e.g. 2 cases damaged, 1 short from supplier"></label>`}
-    <div class="print-only small">Packed: ______ &nbsp; Pallet: ____ &nbsp; Initials: ____</div>
+      <button class="primary accent-btn" data-step-confirm="pack">Packed ✓</button></div>
+      <label class="field diff-note hidden no-print">Why is it different? *<input name="note" placeholder="e.g. 1 case damaged while wrapping"></label>
+      <div class="no-print"><button class="small link-btn" data-undo="picked" style="text-decoration:underline">Undo picked</button></div>`;
+    else body += `<div class="no-print"><button class="small link-btn" data-undo="packed" style="text-decoration:underline">Undo packed</button></div>`;
+  }
+  const stage = packed ? 'Packed' : picked ? 'Picked · now pack' : 'To pick';
+  return `<div class="card pack-line ${packed ? 'done' : picked ? 'picked' : ''} ${pickDiff || packDiff ? 'diff' : ''}" data-sku="${esc(l.sku)}" data-final="${l.final_qty}" data-picked="${l.picked_qty ?? ''}">
+    <div class="row" style="align-items:flex-start"><div style="flex:1"><b>${esc(l.name)}</b><div class="small muted">${esc(l.sku)}${l.uom ? ' · ' + esc(l.uom) : ''}${l.bb_date ? ' · BB ' + fmtDate(l.bb_date) : ''}</div>
+      <div class="small stage-tag">${stage}</div></div>
+      <div class="pick-qty"><span class="small muted">Order</span><b>${int(l.final_qty)}</b><span class="small muted">cases</span></div></div>
+    ${body}
+    <div class="print-only small">Picked: ______ &nbsp; Packed: ______ &nbsp; Pallet: ____ &nbsp; Initials: ____</div>
   </div>`;
 }
 
