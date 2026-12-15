@@ -145,3 +145,15 @@ Choose how products are named (item name, number, or both) and the shipping prod
 - **Category and country** are stored on every product. Edit them by clicking a product name on the consolidated order,
   or in bulk by adding **Category** and **Country** columns to your Excel form and using **Import products**. They carry
   into new rounds and give customers category/country filters on the order form once filled in.
+
+## Packing (warehouse)
+
+- **Warehouse logins** (Team → Add team member → Warehouse) see only the Packing screen at `/packing`.
+- Every **confirmed final order** appears as a **pick list**: item, code, unit, best-before and cases to pick.
+  Packers confirm each line with the cases packed and pallet number. The time (to the second) and the packer are
+  recorded for checking camera footage. A quantity different from the order needs a reason.
+- **Extra items** (e.g. from warehouse stock, a substitute) can be added with where they came from and a note.
+- **Pallet photos** are taken on the phone (resized to 1600px before upload). At least one photo and all lines confirmed
+  are needed to **Mark as packed**, with the number of pallets. Packed orders are locked; the office can reopen them.
+- A full **timeline** of every action, to the second, is kept per order. The pick list can be printed with blanks for
+  packed quantity, pallet and initials. Packing status shows on Wholesaler orders & invoices.

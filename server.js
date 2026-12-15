@@ -65,6 +65,13 @@ const requireUser = (req, res, next) => (req.user ? next() : res.status(401).jso
 const isOwner = (req) => req.user && req.user.role === 'admin';
 const isTeam = (req) => req.user && (req.user.role === 'admin' || req.user.role === 'staff');
 const requireAdmin = (req, res, next) => (isTeam(req) ? next() : res.status(403).json({ error: 'Team members only' }));
+const isPacker = (req) => req.user && ['admin', 'staff', 'warehouse'].includes(req.user.role);
+const requirePacker = (req, res, next) => (isPacker(req) ? next() : res.status(403).json({ error: 'Packing team only' }));
+app.use('/api', (req, res, next) => {
+  if (!req.user || req.user.role !== 'warehouse') return next();
+  if (req.path.startsWith('/pack/') || ['/me', '/logout', '/me/password', '/password'].includes(req.path)) return next();
+  res.status(403).json({ error: 'Warehouse logins can only use packing' });
+});
 const requireOwner = (req, res, next) => (isOwner(req) ? next() : res.status(403).json({ error: 'Only the owner can do this' }));
 // wholesalers can only see and place orders once we've checked their business documents
 function onboardingNeeds(u) {
@@ -809,6 +816,145 @@ app.post('/api/admin/requests/:id/decline', requireAdmin, wrap((req, res) => {
   res.json({ ok: true });
 }));
 
+// ---------------- packing (pick list, confirmed quantities with timestamps, extras, pallet photos) ----------------
+const packEvent = (orderId, userId, kind, sku, qty, detail) => db.prepare('INSERT INTO pack_events (order_id, kind, sku, qty, detail, at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)').run(orderId, kind, sku ?? null, qty ?? null, detail ?? null, nowIso(), userId);
+function packOrder(id) {
+  const o = db.prepare(`SELECT o.*, u.business_name, u.contact_name, u.phone, u.address, u.account_code, r.name AS round_name, r.expected_arrival,
+      p.contact_name AS packed_by_name FROM orders o JOIN users u ON u.id = o.user_id JOIN rounds r ON r.id = o.round_id LEFT JOIN users p ON p.id = o.packed_by WHERE o.id = ?`).get(id);
+  if (!o || !['confirmed', 'invoiced'].includes(o.status)) throw new HttpError(404, 'This order isn\'t ready to pack. Only confirmed final orders appear here.');
+  return o;
+}
+function packDetail(id) {
+  const o = packOrder(id);
+  const lines = db.prepare(`SELECT l.sku, l.final_qty, l.packed_qty, l.packed_at, l.pallet, l.pack_note, i.name, i.pack, i.uom, i.bb_date, i.category, p.contact_name AS packed_by_name
+    FROM order_lines l JOIN round_items i ON i.round_id = ? AND i.sku = l.sku LEFT JOIN users p ON p.id = l.packed_by
+    WHERE l.order_id = ? ORDER BY i.sort`).all(o.round_id, o.id);
+  const extras = db.prepare('SELECT e.*, u.contact_name AS by_name FROM pack_extras e LEFT JOIN users u ON u.id = e.user_id WHERE e.order_id = ? ORDER BY e.id').all(o.id);
+  const photos = db.prepare('SELECT p.id, p.caption, p.size, p.at, u.contact_name AS by_name FROM pack_photos p LEFT JOIN users u ON u.id = p.user_id WHERE p.order_id = ? ORDER BY p.id').all(o.id);
+  const events = db.prepare('SELECT e.kind, e.sku, e.qty, e.detail, e.at, u.contact_name AS by_name FROM pack_events e LEFT JOIN users u ON u.id = e.user_id WHERE e.order_id = ? ORDER BY e.id DESC LIMIT 300').all(o.id);
+  const toPick = lines.filter((l) => (l.final_qty || 0) > 0);
+  return { order: { id: o.id, po_number: o.po_number, customer_ref: o.customer_ref, status: o.status, packing_status: o.packing_status, packed_at: o.packed_at, packed_by_name: o.packed_by_name,
+      pallet_count: o.pallet_count, pack_note: o.pack_note, delivery_date: o.delivery_date || o.expected_arrival, round_name: o.round_name },
+    customer: { name: o.business_name, contact: o.contact_name, phone: o.phone, address: o.address, account_code: o.account_code },
+    lines: toPick, not_shipping: lines.filter((l) => !(l.final_qty > 0)).map((l) => ({ sku: l.sku, name: l.name })),
+    extras, photos, events,
+    progress: { lines: toPick.length, confirmed: toPick.filter((l) => l.packed_qty != null).length, cases: toPick.reduce((a, l) => a + l.final_qty, 0), packed_cases: toPick.reduce((a, l) => a + (l.packed_qty || 0), 0),
+      differences: toPick.filter((l) => l.packed_qty != null && l.packed_qty !== l.final_qty).length } };
+}
+const assertPackable = (o) => { if (o.packing_status === 'packed') throw new HttpError(400, 'This order is marked as packed. Ask the office to reopen it to make changes.'); };
+const startPacking = (o, userId) => { if (o.packing_status === 'not_started') { db.prepare("UPDATE orders SET packing_status = 'in_progress', packing_started_at = ? WHERE id = ?").run(nowIso(), o.id); packEvent(o.id, userId, 'started'); } };
+
+app.get('/api/pack/orders', requirePacker, (req, res) => {
+  const rows = db.prepare(`SELECT o.id, o.po_number, o.status, o.packing_status, o.packed_at, o.pallet_count, u.business_name, r.name AS round_name, r.id AS round_id,
+      COALESCE(o.delivery_date, r.expected_arrival) AS delivery_date,
+      (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id AND final_qty > 0) AS lines,
+      (SELECT COALESCE(SUM(final_qty),0) FROM order_lines WHERE order_id = o.id) AS cases,
+      (SELECT COUNT(*) FROM order_lines WHERE order_id = o.id AND final_qty > 0 AND packed_qty IS NOT NULL) AS confirmed
+    FROM orders o JOIN users u ON u.id = o.user_id JOIN rounds r ON r.id = o.round_id
+    WHERE o.status IN ('confirmed','invoiced') AND (o.packing_status != 'packed' OR o.packed_at >= ?)
+    ORDER BY o.packing_status = 'packed', COALESCE(o.delivery_date, r.expected_arrival), u.business_name COLLATE NOCASE`).all(new Date(Date.now() - 30 * 864e5).toISOString());
+  res.json(rows);
+});
+app.get('/api/pack/orders/:id', requirePacker, wrap((req, res) => res.json(packDetail(req.params.id))));
+
+app.post('/api/pack/orders/:id/lines/:sku', requirePacker, wrap((req, res) => {
+  const o = packOrder(req.params.id); assertPackable(o);
+  const l = db.prepare('SELECT * FROM order_lines WHERE order_id = ? AND sku = ?').get(o.id, req.params.sku);
+  if (!l || !(l.final_qty > 0)) throw new HttpError(404, 'That item isn\'t on this pick list');
+  const b = req.body || {};
+  const undo = b.undo === true;
+  const qty = undo ? null : parseInt(b.packed_qty, 10);
+  if (!undo && !(qty >= 0 && qty <= 100000)) throw new HttpError(400, 'Enter the number of cases packed');
+  const note = strOrNull(b.note);
+  if (!undo && qty !== l.final_qty && !note) throw new HttpError(400, `You packed ${qty} but the order says ${l.final_qty}. Add a note saying why (e.g. "2 cases damaged").`);
+  startPacking(o, req.user.id);
+  const at = nowIso();
+  db.prepare('UPDATE order_lines SET packed_qty = ?, packed_at = ?, packed_by = ?, pallet = ?, pack_note = ? WHERE order_id = ? AND sku = ?')
+    .run(qty, undo ? null : at, undo ? null : req.user.id, undo ? null : strOrNull(b.pallet), undo ? null : note, o.id, l.sku);
+  packEvent(o.id, req.user.id, undo ? 'line_undone' : 'line_confirmed', l.sku, qty, undo ? null : [b.pallet ? `pallet ${b.pallet}` : '', note || ''].filter(Boolean).join(' · ') || null);
+  res.json({ ok: true, at: undo ? null : at });
+}));
+
+app.post('/api/pack/orders/:id/extras', requirePacker, wrap((req, res) => {
+  const o = packOrder(req.params.id); assertPackable(o);
+  const b = req.body || {};
+  const sku = strOrNull(b.sku) ? normSku(b.sku) : null;
+  let description = strOrNull(b.description);
+  if (sku && !description) { const it = db.prepare('SELECT name FROM round_items WHERE round_id = ? AND sku = ?').get(o.round_id, sku); description = it ? it.name : null; }
+  if (!description) throw new HttpError(400, 'Describe the item, or enter an item number from the list');
+  const qty = parseInt(b.qty, 10);
+  if (!(qty > 0 && qty <= 100000)) throw new HttpError(400, 'Enter the number of cases');
+  const source = ['warehouse stock', 'supplier', 'substitute', 'other'].includes(b.source) ? b.source : 'warehouse stock';
+  if (source === 'other' && !strOrNull(b.note)) throw new HttpError(400, 'Say where it came from in the note');
+  startPacking(o, req.user.id);
+  const at = nowIso();
+  const id = db.prepare('INSERT INTO pack_extras (order_id, sku, description, qty, source, note, pallet, at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+    .run(o.id, sku, description.slice(0, 200), qty, source, strOrNull(b.note), strOrNull(b.pallet), at, req.user.id).lastInsertRowid;
+  packEvent(o.id, req.user.id, 'extra_added', sku, qty, `${description} · from ${source}${b.note ? ' · ' + b.note : ''}`);
+  log(`Extra item packed for order ${o.po_number || o.id}: ${description} × ${qty} from ${source}`, { order_id: o.id, user_id: o.user_id });
+  res.json({ id, at });
+}));
+app.delete('/api/pack/extras/:id', requirePacker, wrap((req, res) => {
+  const e = db.prepare('SELECT * FROM pack_extras WHERE id = ?').get(req.params.id);
+  if (!e) throw new HttpError(404, 'Not found');
+  const o = packOrder(e.order_id); assertPackable(o);
+  db.prepare('DELETE FROM pack_extras WHERE id = ?').run(e.id);
+  packEvent(o.id, req.user.id, 'extra_removed', e.sku, e.qty, e.description);
+  res.json({ ok: true });
+}));
+
+app.post('/api/pack/orders/:id/photos', requirePacker, express.raw({ type: '*/*', limit: '13mb' }), wrap((req, res) => {
+  const o = packOrder(req.params.id); assertPackable(o);
+  const buf = req.body;
+  if (!Buffer.isBuffer(buf) || !buf.length) throw new HttpError(400, 'No photo received');
+  if (buf.length > 12 * 1024 * 1024) throw new HttpError(400, 'That photo is too large');
+  const mime = sniffMime(buf);
+  if (!['image/jpeg', 'image/png'].includes(mime)) throw new HttpError(400, 'Please upload a JPG or PNG photo');
+  if (db.prepare('SELECT COUNT(*) n FROM pack_photos WHERE order_id = ?').get(o.id).n >= 30) throw new HttpError(400, 'That\'s the limit of 30 photos for one order');
+  startPacking(o, req.user.id);
+  const at = nowIso();
+  const id = db.prepare('INSERT INTO pack_photos (order_id, mime, size, data, caption, at, user_id) VALUES (?, ?, ?, ?, ?, ?, ?)')
+    .run(o.id, mime, buf.length, buf, strOrNull(String(req.query.caption || '').slice(0, 120)), at, req.user.id).lastInsertRowid;
+  packEvent(o.id, req.user.id, 'photo_added', null, null, req.query.caption ? String(req.query.caption).slice(0, 120) : null);
+  res.json({ id, at });
+}));
+app.get('/api/pack/photos/:id', requirePacker, wrap((req, res) => {
+  const p = db.prepare('SELECT * FROM pack_photos WHERE id = ?').get(req.params.id);
+  if (!p) throw new HttpError(404, 'Photo not found');
+  res.setHeader('Content-Type', p.mime); res.setHeader('X-Content-Type-Options', 'nosniff'); res.setHeader('Cache-Control', 'private, max-age=86400');
+  res.end(p.data);
+}));
+app.delete('/api/pack/photos/:id', requirePacker, wrap((req, res) => {
+  const p = db.prepare('SELECT order_id FROM pack_photos WHERE id = ?').get(req.params.id);
+  if (!p) throw new HttpError(404, 'Photo not found');
+  const o = packOrder(p.order_id); assertPackable(o);
+  db.prepare('DELETE FROM pack_photos WHERE id = ?').run(req.params.id);
+  packEvent(o.id, req.user.id, 'photo_removed');
+  res.json({ ok: true });
+}));
+
+app.post('/api/pack/orders/:id/complete', requirePacker, wrap((req, res) => {
+  const o = packOrder(req.params.id); assertPackable(o);
+  const d = packDetail(o.id);
+  const left = d.lines.filter((l) => l.packed_qty == null);
+  if (left.length) throw new HttpError(400, `${left.length} line${left.length > 1 ? 's are' : ' is'} not confirmed yet: ${left.slice(0, 3).map((l) => l.name).join(', ')}${left.length > 3 ? '…' : ''}`);
+  if (!d.photos.length) throw new HttpError(400, 'Add at least one photo of the pallet(s) before finishing.');
+  const pallets = parseInt((req.body || {}).pallets, 10);
+  if (!(pallets >= 1 && pallets <= 99)) throw new HttpError(400, 'Enter how many pallets');
+  const at = nowIso();
+  db.prepare("UPDATE orders SET packing_status = 'packed', packed_at = ?, packed_by = ?, pallet_count = ?, pack_note = ? WHERE id = ?").run(at, req.user.id, pallets, strOrNull((req.body || {}).note), o.id);
+  packEvent(o.id, req.user.id, 'packed', null, pallets, (req.body || {}).note || null);
+  log(`Order ${o.po_number || o.id} for ${o.business_name} packed: ${pallets} pallet(s), ${d.progress.packed_cases} cases${d.progress.differences ? `, ${d.progress.differences} line(s) differ from the order` : ''}${d.extras.length ? `, ${d.extras.length} extra item(s)` : ''}`, { order_id: o.id, user_id: o.user_id });
+  res.json({ ok: true, at });
+}));
+app.post('/api/pack/orders/:id/reopen', requireAdmin, wrap((req, res) => {
+  const o = packOrder(req.params.id);
+  if (o.packing_status !== 'packed') return res.json({ ok: true });
+  db.prepare("UPDATE orders SET packing_status = 'in_progress', packed_at = NULL, packed_by = NULL WHERE id = ?").run(o.id);
+  packEvent(o.id, req.user.id, 'reopened', null, null, strOrNull((req.body || {}).reason));
+  res.json({ ok: true });
+}));
+
 // ---------------- wholesaler API ----------------
 app.get('/api/my/rounds', requireUser, (req, res) => {
   const rows = db.prepare(`SELECT r.*, o.id AS order_id, o.status AS order_status, o.po_number, o.invoice_number,
@@ -1025,8 +1171,8 @@ app.post('/api/admin/wholesalers/:id/password', requireAdmin, wrap((req, res) =>
 
 // ---------------- owner: team members ----------------
 app.get('/api/admin/staff', requireOwner, (req, res) => {
-  res.json(db.prepare(`SELECT id, username, contact_name, email, phone, active, created_at, (SELECT MAX(expires) FROM sessions WHERE user_id = users.id) AS last_session
-    FROM users WHERE role = 'staff' ORDER BY contact_name COLLATE NOCASE`).all());
+  res.json(db.prepare(`SELECT id, username, contact_name, email, phone, active, created_at, (SELECT MAX(expires) FROM sessions WHERE user_id = users.id) AS last_session, role
+    FROM users WHERE role IN ('staff','warehouse') ORDER BY role, contact_name COLLATE NOCASE`).all());
 });
 app.post('/api/admin/staff', requireOwner, wrap((req, res) => {
   const b = req.body || {};
@@ -1035,14 +1181,15 @@ app.post('/api/admin/staff', requireOwner, wrap((req, res) => {
   if (db.prepare('SELECT 1 FROM users WHERE username = ?').get(username)) throw new HttpError(400, 'That username is already taken');
   if (!strOrNull(b.contact_name)) throw new HttpError(400, 'Name is required');
   const password = b.password && String(b.password).length >= 8 ? String(b.password) : randomPassword();
+  const role = b.role === 'warehouse' ? 'warehouse' : 'staff';
   const id = db.prepare(`INSERT INTO users (role, username, pw_hash, business_name, contact_name, email, phone, verification_status, location_check, created_by)
-    VALUES ('staff', ?, ?, ?, ?, ?, ?, 'approved', 0, ?)`).run(username, hashPassword(password), getSettings().company_name, b.contact_name.trim(), strOrNull(b.email), strOrNull(b.phone), req.user.id).lastInsertRowid;
-  log(`Team member added: ${b.contact_name} (${username})`, { user_id: id });
-  res.json({ id, username, password });
+    VALUES (?, ?, ?, ?, ?, ?, ?, 'approved', 0, ?)`).run(role, username, hashPassword(password), getSettings().company_name, b.contact_name.trim(), strOrNull(b.email), strOrNull(b.phone), req.user.id).lastInsertRowid;
+  log(`${role === 'warehouse' ? 'Warehouse' : 'Team'} member added: ${b.contact_name} (${username})`, { user_id: id });
+  res.json({ id, username, password, role });
 }));
 app.put('/api/admin/staff/:id', requireOwner, wrap((req, res) => {
   const b = req.body || {};
-  const r = db.prepare("UPDATE users SET contact_name = COALESCE(?, contact_name), email = ?, phone = ?, active = ? WHERE id = ? AND role = 'staff'")
+  const r = db.prepare("UPDATE users SET contact_name = COALESCE(?, contact_name), email = ?, phone = ?, active = ? WHERE id = ? AND role IN ('staff','warehouse')")
     .run(strOrNull(b.contact_name), strOrNull(b.email), strOrNull(b.phone), b.active ? 1 : 0, req.params.id);
   if (!r.changes) throw new HttpError(404, 'Team member not found');
   if (!b.active) db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
@@ -1050,7 +1197,7 @@ app.put('/api/admin/staff/:id', requireOwner, wrap((req, res) => {
 }));
 app.post('/api/admin/staff/:id/password', requireOwner, wrap((req, res) => {
   const pw = req.body && req.body.password && String(req.body.password).length >= 8 ? String(req.body.password) : randomPassword();
-  const r = db.prepare("UPDATE users SET pw_hash = ? WHERE id = ? AND role = 'staff'").run(hashPassword(pw), req.params.id);
+  const r = db.prepare("UPDATE users SET pw_hash = ? WHERE id = ? AND role IN ('staff','warehouse')").run(hashPassword(pw), req.params.id);
   if (!r.changes) throw new HttpError(404, 'Team member not found');
   db.prepare('DELETE FROM sessions WHERE user_id = ?').run(req.params.id);
   res.json({ password: pw });
@@ -1599,7 +1746,7 @@ const baseUrl = (req) => process.env.PUBLIC_URL || `${req.protocol}://${req.get(
 app.use(express.static(path.join(__dirname, 'public'), { index: false, extensions: ['html'] }));
 app.get('/', (req, res) => {
   if (!req.user) return res.redirect('/login');
-  res.redirect(req.user.role === 'admin' ? '/admin' : '/portal');
+  res.redirect({ admin: '/admin', staff: '/admin', warehouse: '/packing' }[req.user.role] || '/portal');
 });
 app.get('/healthz', (req, res) => res.send('ok'));
 

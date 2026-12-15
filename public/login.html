@@ -28,7 +28,7 @@
 <script>
 const goNext = (role) => {
   const next = new URLSearchParams(location.search).get('next');
-  location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : (role === 'admin' || role === 'staff' ? '/admin' : '/portal');
+  location.href = next && next.startsWith('/') && !next.startsWith('//') ? next : ({ admin: '/admin', staff: '/admin', warehouse: '/packing' }[role] || '/portal');
 };
 // Step 2 for customers: confirm the device is in their business area
 function locationStep(role) {

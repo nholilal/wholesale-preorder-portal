@@ -10,6 +10,7 @@ const ACTIONS = ['', 'Allocate in full', 'Share pro-rata across wholesalers', 'P
 
 (async function init() {
   let me; try { me = await loadMe(); } catch { return; }
+  if (me.user.role === 'warehouse') { location.href = '/packing'; return; }
   if (!['admin', 'staff'].includes(me.user.role)) { location.href = '/portal'; return; }
   OWNER = me.user.role === 'admin';
   document.body.classList.toggle('staff', !OWNER);
@@ -371,6 +372,10 @@ function orderActions(o) {
     b.push(`<span class="small edi-links" title="X12 EDI files">EDI ${e.map((t) => `<a href="/api/orders/${o.id}/edi/${t}">${t}</a>`).join(' ')}</span>`);
   }
   if (o.edi_ref) b.push(`<span class="badge open" title="${esc(o.edi_ref)}">EDI</span>`);
+  if (['confirmed', 'invoiced'].includes(o.status)) {
+    const ps = { not_started: ['open', 'Not packed'], in_progress: ['pending', 'Packing'], packed: ['approved', 'Packed'] }[o.packing_status || 'not_started'];
+    b.push(`<a class="small" href="/packing#order/${o.id}" title="Pick list and packing record">${badge(ps[0], ps[1])}</a>`);
+  }
   return b.join(' ');
 }
 
@@ -668,21 +673,23 @@ async function showTeam() {
   view.onclick = null;
   view.innerHTML = `
     <div class="row" style="margin-bottom:1rem"><h1 style="margin:0">Team</h1><span class="spacer"></span><button class="primary" id="add-staff">Add team member</button></div>
-    <p class="muted" style="margin-top:0">Team members get their own login to the back office. They can add customers, upload customer documents and order history, add items and import product lists, and work on the consolidated order and receiving. New customers and uploads they add wait for your approval. They can't approve customers, change prices, settings or terms, confirm final orders or issue invoices.</p>
-    <div class="table-wrap"><table><thead><tr><th>Name</th><th>Username</th><th>Email / phone</th><th>Status</th><th></th></tr></thead><tbody>
-    ${list.map((u) => `<tr data-id="${u.id}"><td><b>${esc(u.contact_name)}</b></td><td><code>${esc(u.username)}</code></td><td class="small">${esc(u.email || '')}<br>${esc(u.phone || '')}</td>
+    <p class="muted" style="margin-top:0"><b>Warehouse</b> logins only see the Packing screen: pick lists for confirmed orders, confirming what's packed, extra items and pallet photos. <b>Staff</b> logins get the back office as described next.</p>
+    <p class="muted" style="margin-top:0">Staff members get their own login to the back office. They can add customers, upload customer documents and order history, add items and import product lists, and work on the consolidated order and receiving. New customers and uploads they add wait for your approval. They can't approve customers, change prices, settings or terms, confirm final orders or issue invoices.</p>
+    <div class="table-wrap"><table><thead><tr><th>Name</th><th>Role</th><th>Username</th><th>Email / phone</th><th>Status</th><th></th></tr></thead><tbody>
+    ${list.map((u) => `<tr data-id="${u.id}"><td><b>${esc(u.contact_name)}</b></td><td>${u.role === 'warehouse' ? 'Warehouse (packing only)' : 'Staff'}</td><td><code>${esc(u.username)}</code></td><td class="small">${esc(u.email || '')}<br>${esc(u.phone || '')}</td>
       <td>${u.active ? '<span class="badge good">Active</span>' : '<span class="badge bad">Disabled</span>'}</td>
-      <td style="white-space:nowrap"><button class="small" data-a="toggle">${u.active ? 'Disable' : 'Enable'}</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="5" class="muted" style="padding:1.5rem">No team members yet.</td></tr>'}
+      <td style="white-space:nowrap"><button class="small" data-a="toggle">${u.active ? 'Disable' : 'Enable'}</button> <button class="small" data-a="pw">Reset password</button></td></tr>`).join('') || '<tr><td colspan="6" class="muted" style="padding:1.5rem">No team members yet.</td></tr>'}
     </tbody></table></div>`;
   $('#add-staff').onclick = () => {
     const d = dialog(`<div class="dlg-head"><h2>Add team member</h2></div><div class="dlg-body form-grid">
+      <label class="field full">Role<select name="role"><option value="staff">Staff: back office (customers, uploads, products, receiving)</option><option value="warehouse">Warehouse: packing only</option></select></label>
       <label class="field">Name *<input name="contact_name"></label><label class="field">Username *<input name="username" autocapitalize="none"></label>
       <label class="field">Email<input name="email" type="email"></label><label class="field">Phone<input name="phone" type="tel"></label>
       <label class="field">Password<input name="password" placeholder="Leave blank to generate"></label></div>
       <div class="dlg-foot"><button data-close>Cancel</button><button class="primary" data-ok>Create login</button></div>`);
     $('[data-ok]', d).onclick = async () => {
       const v = (n) => $(`[name=${n}]`, d).value;
-      try { const r = await api('/api/admin/staff', { method: 'POST', body: { contact_name: v('contact_name'), username: v('username'), email: v('email'), phone: v('phone'), password: v('password') } }); d.close(); staffCredentials(v('contact_name'), r.username, r.password); showTeam(); } catch (e) { fail(e); }
+      try { const r = await api('/api/admin/staff', { method: 'POST', body: { role: v('role'), contact_name: v('contact_name'), username: v('username'), email: v('email'), phone: v('phone'), password: v('password') } }); d.close(); staffCredentials(v('contact_name'), r.username, r.password, r.role); showTeam(); } catch (e) { fail(e); }
     };
   };
   view.querySelector('tbody').addEventListener('click', async (e) => {
@@ -694,8 +701,8 @@ async function showTeam() {
     } catch (err) { fail(err); }
   });
 }
-function staffCredentials(name, username, password) {
-  const msg = `Hi ${name},\n\nYour staff login for the ${COMPANY.name} pre-order back office:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nPlease change your password after you first sign in.`;
+function staffCredentials(name, username, password, role) {
+  const msg = `Hi ${name},\n\nYour ${role === 'warehouse' ? 'warehouse login for packing orders' : 'staff login for the ' + COMPANY.name + ' pre-order back office'}:\n\nWebsite: ${location.origin}/login\nUsername: ${username}\nPassword: ${password}\n\nPlease change your password after you first sign in.`;
   const d = dialog(`<div class="dlg-head"><h2>Login details for ${esc(name)}</h2></div><div class="dlg-body stack"><div class="notice">This password is shown only once. Copy it now.</div><div class="copybox">${esc(msg)}</div></div>
     <div class="dlg-foot"><button id="copy">Copy message</button><button class="primary" data-close>Done</button></div>`);
   $('#copy', d).onclick = () => navigator.clipboard.writeText(msg).then(() => toast('Copied')).catch(() => toast('Select the text and copy it', true));

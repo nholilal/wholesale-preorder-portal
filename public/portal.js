@@ -6,6 +6,7 @@ const view = $('#view');
   let me; try { me = await loadMe(); } catch { return; }
   if (me.location_required) { location.href = '/login'; return; }
   ME = me.user; ME.needs = me.needs || [];
+  if (ME.role === 'warehouse') { location.href = '/packing'; return; }
   if (ME.role === 'admin' || ME.role === 'staff') { $('#who').innerHTML = 'Admin preview · <a href="/admin" style="color:#fff">Back office</a>'; }
   else $('#who').textContent = ME.business_name || ME.username;
   $('#brand').textContent = COMPANY.name || 'Pre-Order Portal';

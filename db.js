@@ -15,7 +15,7 @@ CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, value TEXT);
 
 CREATE TABLE IF NOT EXISTS users (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
-  role TEXT NOT NULL CHECK (role IN ('admin','staff','wholesaler')),
+  role TEXT NOT NULL CHECK (role IN ('admin','staff','warehouse','wholesaler')),
   username TEXT NOT NULL UNIQUE COLLATE NOCASE,
   pw_hash TEXT NOT NULL,
   business_name TEXT, contact_name TEXT, email TEXT, phone TEXT, address TEXT,
@@ -152,13 +152,13 @@ CREATE TABLE IF NOT EXISTS history_lines (
   PRIMARY KEY (history_id, sku)
 );
 `);
-// staff role: older databases only allowed admin/wholesaler, so rebuild the users table once
+// team roles: older databases allowed fewer roles, so rebuild the users table once to allow staff and warehouse
 {
   const sql = db.prepare("SELECT sql FROM sqlite_master WHERE type='table' AND name='users'").get().sql;
-  if (!sql.includes("'staff'")) {
+  if (!sql.includes("'warehouse'")) {
     db.pragma('foreign_keys = OFF');
     db.transaction(() => {
-      db.exec(sql.replace(/CREATE TABLE (IF NOT EXISTS )?users/, 'CREATE TABLE users_new').replace("('admin','wholesaler')", "('admin','staff','wholesaler')"));
+      db.exec(sql.replace(/CREATE TABLE (IF NOT EXISTS )?users/, 'CREATE TABLE users_new').replace(/\('admin',('staff',)?'wholesaler'\)/, "('admin','staff','warehouse','wholesaler')"));
       db.exec('INSERT INTO users_new SELECT * FROM users; DROP TABLE users; ALTER TABLE users_new RENAME TO users;');
     })();
     db.pragma('foreign_keys = ON');
@@ -182,6 +182,42 @@ addColumn('orders', 'edi_ref', 'TEXT');
 addColumn('orders', 'qb_exported_at', 'TEXT');
 addColumn('round_items', 'category', 'TEXT');      // e.g. Sauces & condiments (for filtering later)
 addColumn('round_items', 'country', 'TEXT');       // country of origin, e.g. South Africa
+// packing the final order onto pallets
+addColumn('order_lines', 'packed_qty', 'INTEGER');
+addColumn('order_lines', 'packed_at', 'TEXT');
+addColumn('order_lines', 'packed_by', 'INTEGER');
+addColumn('order_lines', 'pallet', 'TEXT');
+addColumn('order_lines', 'pack_note', 'TEXT');
+addColumn('orders', 'packing_status', "TEXT NOT NULL DEFAULT 'not_started'"); // not_started | in_progress | packed
+addColumn('orders', 'packing_started_at', 'TEXT');
+addColumn('orders', 'packed_at', 'TEXT');
+addColumn('orders', 'packed_by', 'INTEGER');
+addColumn('orders', 'pallet_count', 'INTEGER');
+addColumn('orders', 'pack_note', 'TEXT');
+db.exec(`
+CREATE TABLE IF NOT EXISTS pack_extras (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  sku TEXT, description TEXT NOT NULL, qty INTEGER NOT NULL,
+  source TEXT NOT NULL,       -- warehouse stock, supplier, substitute, other
+  note TEXT, pallet TEXT,
+  at TEXT NOT NULL, user_id INTEGER
+);
+CREATE TABLE IF NOT EXISTS pack_photos (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  mime TEXT NOT NULL, size INTEGER NOT NULL, data BLOB NOT NULL, caption TEXT,
+  at TEXT NOT NULL, user_id INTEGER
+);
+-- every packing action, with the second it happened, for checking camera footage
+CREATE TABLE IF NOT EXISTS pack_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  order_id INTEGER NOT NULL REFERENCES orders(id) ON DELETE CASCADE,
+  kind TEXT NOT NULL, sku TEXT, qty INTEGER, detail TEXT,
+  at TEXT NOT NULL, user_id INTEGER
+);
+CREATE INDEX IF NOT EXISTS pack_events_order ON pack_events(order_id, at);
+`);
 db.exec(`
 CREATE TABLE IF NOT EXISTS product_requests (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -221,7 +257,7 @@ CREATE TABLE IF NOT EXISTS login_checks (
 CREATE INDEX IF NOT EXISTS login_checks_user ON login_checks(user_id, at);
 `);
 // the owner and staff never need verifying
-db.prepare("UPDATE users SET verification_status = 'approved' WHERE role IN ('admin','staff') AND verification_status != 'approved'").run();
+db.prepare("UPDATE users SET verification_status = 'approved' WHERE role IN ('admin','staff','warehouse') AND verification_status != 'approved'").run();
 
 // ---------- passwords ----------
 function hashPassword(pw) {
@@ -382,6 +418,10 @@ function seed() {
 function seedDemo(password) {
   if (!db.prepare("SELECT 1 FROM users WHERE username = 'teststaff'").get()) {
     db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name, verification_status) VALUES ('staff', 'teststaff', ?, 'Test Staff', 'Test Staff', 'approved')")
+      .run(hashPassword(password));
+  }
+  if (!db.prepare("SELECT 1 FROM users WHERE username = 'testwarehouse'").get()) {
+    db.prepare("INSERT INTO users (role, username, pw_hash, business_name, contact_name, verification_status, location_check) VALUES ('warehouse', 'testwarehouse', ?, 'Test Warehouse', 'Test Packer', 'approved', 0)")
       .run(hashPassword(password));
   }
   if (!db.prepare("SELECT 1 FROM users WHERE username = 'newcustomer'").get()) {

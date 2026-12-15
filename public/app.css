@@ -181,3 +181,29 @@ body.staff .owner-only { display: none !important; }
 
 .edi-links a { margin: 0 .15rem; }
 .notice.good { background: var(--good-bg); color: var(--good); }
+
+/* packing */
+.pack-card { display: block; color: inherit; text-decoration: none; }
+.pack-card:hover { border-color: var(--brand-2); }
+.bar { height: 6px; background: var(--line); border-radius: 99px; overflow: hidden; margin-top: .4rem; }
+.bar span { display: block; height: 100%; background: var(--good); }
+.pack-line { padding: .8rem; }
+.pack-line.done { background: var(--good-bg); border-color: #bfe0cb; }
+.pack-line.diff { background: var(--bad-bg); border-color: #f2c4c0; }
+.pick-qty { text-align: center; min-width: 64px; line-height: 1.1; }
+.pick-qty b { display: block; font-size: 1.6rem; }
+.pack-inputs { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: .5rem; align-items: end; margin-top: .5rem; }
+.pack-inputs .field { min-width: 0; }
+.pack-inputs input { font-size: 1.1rem; width: 100%; min-width: 0; box-sizing: border-box; }
+.pack-inputs button { height: 2.6rem; white-space: nowrap; }
+.photo-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: .6rem; }
+.photo-grid figure { margin: 0; }
+.photo-grid img { width: 100%; aspect-ratio: 4/3; object-fit: cover; border-radius: 8px; border: 1px solid var(--line); display: block; }
+.timeline { padding-left: 1.1rem; line-height: 1.6; }
+.print-only { display: none; }
+@media print {
+  .topbar, .no-print, details, #photos, .photo-grid, .tabs { display: none !important; }
+  .print-only { display: block; margin-top: .3rem; }
+  .pack-line { break-inside: avoid; background: #fff !important; }
+  body.packing h2 { margin-top: .6rem; }
+}
